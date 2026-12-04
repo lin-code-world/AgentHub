@@ -16,6 +16,7 @@ import * as api from "../../api/ipc";
 import type { ProxyKeyRow, ProxyRoute, ProxyRouteOrder } from "../../types";
 import { useAppStore } from "../../stores/app";
 import { toast as ElMessage } from "../../utils/toast";
+import { copyToClipboard } from "../../utils/clipboard";
 import { fmtInt, fmtK } from "./format";
 
 const app = useAppStore();
@@ -109,17 +110,23 @@ async function doCreate() {
   }
 }
 
-function copySecret() {
-  navigator.clipboard?.writeText(secretKey.value).catch(() => {});
+async function copySecret() {
+  if (!(await copyToClipboard(secretKey.value))) {
+    ElMessage.error("复制失败");
+    return;
+  }
   secretCopied.value = true;
   setTimeout(() => (secretCopied.value = false), 1500);
 }
 
 /** 列表行内快捷复制完整 Key（行内按钮短暂显示“已复制”） */
 const copiedId = ref("");
-function copyKeyRow(k: ProxyKeyRow) {
+async function copyKeyRow(k: ProxyKeyRow) {
   if (!k.secret) return;
-  navigator.clipboard?.writeText(k.secret).catch(() => {});
+  if (!(await copyToClipboard(k.secret))) {
+    ElMessage.error("复制失败");
+    return;
+  }
   copiedId.value = k.id;
   setTimeout(() => (copiedId.value = ""), 1500);
 }

@@ -20,6 +20,7 @@ import { fmtInt, fmtK, fmtDate, fmtAgo, fmtCredits, ACCOUNT_STATUS, channelName,
 // 顶部渠道切换（收起态方块）与「上游启闭」弹窗共用同一份渠道图标映射
 import { CHANNEL_ICONS, channelInitial } from "./channelIcons";
 import { coalesceAsync } from "../../utils/timing";
+import { copyToClipboard } from "../../utils/clipboard";
 import { denyState } from "../../api/caps";
 import { loadPhaseOf } from "./loadState";
 import { solveCaptcha, cancelCaptcha, CaptchaCancelledError } from "../../utils/aliyunCaptcha";
@@ -1732,13 +1733,12 @@ const errRow = ref<ProxyAccount | null>(null);
 const errCopied = ref(false);
 async function copyErr() {
   if (!errRow.value?.lastError) return;
-  try {
-    await navigator.clipboard.writeText(errRow.value.lastError.message);
-    errCopied.value = true;
-    setTimeout(() => (errCopied.value = false), 1600);
-  } catch {
+  if (!(await copyToClipboard(errRow.value.lastError.message))) {
     toast("复制失败，请手动选择复制", "err");
+    return;
   }
+  errCopied.value = true;
+  setTimeout(() => (errCopied.value = false), 1600);
 }
 
 // ===== 事件订阅与生命周期 =====

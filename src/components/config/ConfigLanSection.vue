@@ -16,6 +16,7 @@ import { computed, ref, watch } from "vue";
 import { useAppStore } from "../../stores/app";
 import * as api from "../../api/ipc";
 import type { AdminAccessInfo } from "../../api/ipc";
+import { copyToClipboard } from "../../utils/clipboard";
 
 const app = useAppStore();
 
@@ -80,11 +81,8 @@ function feedback(text: string) {
   stateTimer = window.setTimeout(() => (saveState.value = ""), 2600);
 }
 
-function copyText(text: string, what: string) {
-  navigator.clipboard
-    ?.writeText(text)
-    .then(() => feedback(`${what}已复制`))
-    .catch(() => feedback("复制失败"));
+async function copyText(text: string, what: string) {
+  feedback((await copyToClipboard(text)) ? `${what}已复制` : "复制失败");
 }
 
 /** 复制令牌 = 重置令牌：每次点击都生成新的随机令牌（旧令牌立即失效、浏览器会话作废），
@@ -103,15 +101,9 @@ async function resetAndCopyToken() {
     return;
   }
   await refresh();
-  try {
-    if (!navigator.clipboard) throw new Error("clipboard unavailable");
-    await navigator.clipboard.writeText(token);
-    feedback("新令牌已复制，旧令牌立即失效，浏览器需重新登录");
-  } catch {
-    feedback("令牌已更新，但复制失败，请再点一次");
-  } finally {
-    resetting.value = false;
-  }
+  const copied = await copyToClipboard(token);
+  resetting.value = false;
+  feedback(copied ? "新令牌已复制，旧令牌立即失效，浏览器需重新登录" : "令牌已更新，但复制失败，请再点一次");
 }
 
 /** 保存并重启监听：只提交端口与绑定地址（proxy_set_listen），别的字段一律不动；
