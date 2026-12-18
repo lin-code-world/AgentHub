@@ -422,12 +422,13 @@ const DEFAULTS = {
       llmProxyPath: "/autoclaw-proxy/proxy/autoclaw",
       authAppId: "100003",
       authAppKey: "38d2391985e2369a5fb8227d8e6cd5e5",
-      // 2.3.0 由维护者指定（原 1.17.8 / 1.18.5 已过期）；两域同值，勿再拆成两个版本
-      llmVersion: "2.3.0",
-      apiVersion: "2.3.0",
+      // 2.7.0 由维护者指定（2026-12-18 对齐本机最新客户端 2.7.0.575；原 2.3.0 已过期）；两域同值，勿再拆成两个版本
+      llmVersion: "2.7.0",
+      apiVersion: "2.7.0",
       catalogPath: "/autoclaw-proxy/proxy/autoclaw-model-config",
-      taskCompletePath: "/autoclaw-proxy/proxy/autoclaw-task-complete",
-      taskListPath: "/autoclaw-proxy/proxy/autoclaw-task-list",
+      // 每日签到（旧 autoclaw-task-complete / task-list 2026-12-18 实测已下线 404，改走新版端点）
+      checkinCardPath: "/asset-operation/api/v1/checkin/card",
+      checkinClaimPath: "/asset-operation/api/v1/checkin/claim",
       refreshPath: "/userapi/v1/refresh",
       refreshFallbackPath: "/userapi/v1/agent-refresh",
       sendCodePath: "/userapi/v1/agent-send-code",
@@ -454,13 +455,13 @@ const DEFAULTS = {
       llmProxyPath: "/autoclaw-proxy/proxy/autoclaw",
       authAppId: "100003",
       authAppKey: "38d2391985e2369a5fb8227d8e6cd5e5",
-      // 国际版客户端本机**未安装**：2.3.0 按国内版同值填（两区共用一个客户端、只换域名），
+      // 国际版客户端本机**未安装**：2.7.0 按国内版同值填（两区共用一个客户端、只换域名），
       // 若实测发现国际版有独立版本号，再单独改这里。
-      llmVersion: "2.3.0",
-      apiVersion: "2.3.0",
+      llmVersion: "2.7.0",
+      apiVersion: "2.7.0",
       catalogPath: "/autoclaw-proxy/proxy/autoclaw-model-config",
-      taskCompletePath: "/autoclaw-proxy/proxy/autoclaw-task-complete",
-      taskListPath: "/autoclaw-proxy/proxy/autoclaw-task-list",
+      checkinCardPath: "/asset-operation/api/v1/checkin/card",
+      checkinClaimPath: "/asset-operation/api/v1/checkin/claim",
       refreshPath: "/userapi/v1/refresh",
       refreshFallbackPath: "/userapi/v1/agent-refresh",
       sendCodePath: "/userapi/v1/agent-send-code",

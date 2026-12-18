@@ -76,15 +76,15 @@ function offline() {
     assert(!("x-harness-type" in llm), "LLM 域禁发 X-Harness-Type（上游对它 403 pay-view/406）");
     assert(llm["x-tm"] === "win" || llm["x-tm"] === "mac", "LLM 域 X-Tm 只发 mac/win（禁 linux）");
     assert(llm["x-request-model"] === "zaicoding_glm-5.3", "LLM 域 X-Request-Model = 完整路由 ID");
-    // 期望值对齐 rules.cjs 的 DEFAULTS：2.3.0 由维护者指定（原 1.17.8 / 1.18.5 已过期，两域同值）
-    assert(llm["x-version"] === "2.3.0", "LLM 域 X-Version = llmVersion");
+    // 期望值对齐 rules.cjs 的 DEFAULTS：2.7.0 由维护者指定（2026-12-18 对齐本机最新客户端 2.7.0.575，两域同值）
+    assert(llm["x-version"] === "2.7.0", "LLM 域 X-Version = llmVersion");
     assert(llm.x_trace_id === "autoclaw-desktop", "LLM 域 trace 头对齐上游字面量");
     assert(/^[0-9a-f-]{36}$/.test(llm["x-request-id"]), "X-Request-Id 为 UUID 形态");
     // userapi 域：小写 authorization、必发 X-Harness-Type、签名三件套、版本门控头
     assert(api.authorization === "Bearer tok-1" && !("x-authorization" in api), "userapi 域认证头是小写 authorization");
     assert(api["x-harness-type"] === "zcode", "userapi 域必发 X-Harness-Type（客户端指纹）");
     assert(!!api["x-auth-sign"] && !!api["x-auth-timestamp"] && api["x-auth-appid"] === "100003", "userapi 域签名三件套齐备");
-    assert(api["x-version"] === "2.3.0", "userapi 域 X-Version = apiVersion（版本门控；与 llmVersion 同值）");
+    assert(api["x-version"] === "2.7.0", "userapi 域 X-Version = apiVersion（版本门控；与 llmVersion 同值）");
     assert(api["x-tm"] === "win" || api["x-tm"] === "linux", "userapi 域 X-Tm 按宿主平台如实发");
     // 匿名形态（登录链 token 空串）：整条 authorization 头不出现
     const anon = headers.signedAuthHeaders(cfg, "");
@@ -225,7 +225,7 @@ const jwtOf = (uid, expSec) => {
 
 function fakeUpstream() {
   const seen = [];
-  let taskCompleteCalls = 0;
+  let claimCount = 0;
   const server = http.createServer((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
@@ -274,13 +274,36 @@ function fakeUpstream() {
           { id: "zai_glm-5.3-flash", name: "GLM-5.3-Flash", input: ["image"], reasoning: true, contextWindow: 1048576, maxTokens: 131072 },
         ] });
       }
-      if (req.url.includes("autoclaw-task-complete")) {
-        taskCompleteCalls += 1;
-        if (taskCompleteCalls === 1) return reply(200, { code: 0, data: { already_completed: false, success: true, reward_points: 50, task_id: "daily_signin" } });
-        return reply(200, { code: 0, data: { already_completed: true, success: false, reward_points: 0, task_id: "daily_signin" } });
+      if (req.url.includes("/asset-operation/api/v1/checkin/card")) {
+        assert(req.method === "GET", "假上游: checkin/card 是 GET");
+        assert(/^[0-9a-f-]{36}$/.test(String(req.headers["x-request-id"] || "")), "假上游: checkin/card 带 X-Request-ID（uuid）");
+        const claimed = claimCount > 0;
+        return reply(200, {
+          code: 0,
+          data: {
+            biz_date: "2026-12-18",
+            card_visible: true,
+            claim_status: claimed ? "claimed" : "unclaimed",
+            claimed_amount: claimed ? 50 : 0,
+          },
+        });
       }
-      if (req.url.includes("autoclaw-task-list")) {
-        return reply(200, { code: 0, data: [{ task_id: "daily_signin", completed: false }] });
+      if (req.url.includes("/asset-operation/api/v1/checkin/claim")) {
+        assert(req.method === "POST", "假上游: checkin/claim 是 POST");
+        assert(/^[0-9a-f-]{36}$/.test(String(req.headers["x-request-id"] || "")), "假上游: checkin/claim 带 X-Request-ID（uuid）");
+        assert(/^[0-9a-f-]{36}$/.test(String((body && body.client_request_id) || "")), "假上游: claim body 带 client_request_id（uuid）");
+        claimCount += 1;
+        const replayed = claimCount > 1;
+        return reply(200, {
+          code: 0,
+          data: {
+            result: "success",
+            biz_date: "2026-12-18",
+            claimed_amount: 50,
+            retryable: false,
+            items: [{ amount: 50, replayed, reward_ref: "2026-12-18", reward_source: "daily", status: "granted", title: "每日签到" }],
+          },
+        });
       }
       if (req.url.includes("/agent-assetmgr/api/v2/wallets")) {
         return reply(200, { code: 0, data: { total_balance: 1234, wallets: [
@@ -324,7 +347,7 @@ function fakeUpstream() {
       reply(404, { message: "not found" });
     });
   });
-  return { server, seen, reset: () => { seen.length = 0; taskCompleteCalls = 0; } };
+  return { server, seen, reset: () => { seen.length = 0; claimCount = 0; } };
 }
 
 // ===== 端到端（真 adapters + 假上游）=====
@@ -395,13 +418,15 @@ async function e2e() {
     assert(credits.credits === 1234 && Array.isArray(credits.wallets) && credits.wallets[0].displayName === "积分钱包", "余额走 v2 钱包归一");
     assert(credits.subscription && credits.subscription.planName === "AutoClaw 会员", "订阅信息浅搜归一");
 
-    // —— 4. 签到幂等：首次真领取 / 二次 already（判据看 reward 而非 HTTP 状态）
+    // —— 4. 签到（新版 checkin/card + checkin/claim）：状态探测 / 首次领取 / 二次按 replayed 判幂等
+    const cs0 = await ad.checkinStatus(acc, secrets);
+    assert(cs0.ok === true && cs0.claimable === true, "checkinStatus 只读 card（未签到 → 可签到）");
     const c1 = await ad.checkin(acc, secrets);
     assert(c1.ok === true && c1.credit === 50 && !c1.already, "首次签到成功 +50");
     const c2 = await ad.checkin(acc, secrets);
-    assert(c2.ok === true && c2.already === true, "二次签到按 already_completed 判幂等");
+    assert(c2.ok === true && c2.already === true, "二次签到按 items.replayed 判幂等");
     const cs = await ad.checkinStatus(acc, secrets);
-    assert(cs.ok === true && cs.claimable === true, "checkinStatus 只读 task-list");
+    assert(cs.ok === true && cs.already === true, "checkinStatus 只读 card（已签到 → already）");
 
     // —— 5. 刷新：400002 降级 agent-refresh；不落库（noPersist）；后续对话用缓存新 token
     const rr = await ad.refreshToken(acc, secrets);

@@ -151,7 +151,7 @@ function makeAutoClaw(channel, deps) {
         accept: "*/*",
         "x-product": "autoclaw",
         "x-client-type": "pc",
-        "x-version": c.llmVersion || "2.3.0",
+        "x-version": c.llmVersion || "2.7.0",
       };
     },
 
@@ -285,7 +285,7 @@ function makeAutoClaw(channel, deps) {
       }
     },
 
-    /** 每日签到：POST task-complete（daily_signin），判据看 reward/success 而非 HTTP 状态（checkin.cjs）。 */
+    /** 每日签到：POST checkin/claim（新版协议见 checkin.cjs；旧 task-complete 已下线）。 */
     async checkin(account, secrets) {
       const c = cfg();
       const { token } = credentialsOf(account, secrets);
@@ -301,7 +301,7 @@ function makeAutoClaw(channel, deps) {
       return r;
     },
 
-    /** 签到状态探测（只读 task-list） */
+    /** 签到状态探测（只读 GET checkin/card） */
     async checkinStatus(account, secrets) {
       const c = cfg();
       const { token } = credentialsOf(account, secrets);

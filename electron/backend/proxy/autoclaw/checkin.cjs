@@ -8,17 +8,31 @@
  *    此注释为版权与授权声明，禁止删除。
  * ============================================================
  */
-// 反代网关 · AutoClaw 每日签到（协议事实：官方客户端实测）
+// 反代网关 · AutoClaw 每日签到（协议事实：官方客户端 2.7.0 实测）
 //
-// task_id: daily_signin 走「完成客户端任务」通用入口。判据的关键：**不能只看 HTTP 状态码**——
-// 当天已签到时上游返回 HTTP 200 + success:false + already_completed:true + reward_points:0。
-// 「本次真领到」的判据 = reward_points > 0 或 (success && !already_completed)。
+// 2026-12-18 起上游下线旧 /autoclaw-proxy/proxy/autoclaw-task-complete 与 task-list（一律 404），
+// 签到改走 /asset-operation/api/v1/checkin/card（GET，查今日状态）与 .../checkin/claim（POST，领取）。
+// 领取是幂等的：当日已领过再 POST 仍返回 result:"success"，但 items 全部 replayed:true——
+// 「本次真领到」的判据 = result 为 success/partial_success 且 items 非空且并非全部 replayed。
+// 两个请求都带 X-Request-ID（uuid）；claim 的 body 是 { client_request_id: uuid }。
 "use strict";
-
-const DAILY_SIGNIN_TASK_ID = "daily_signin";
+const crypto = require("node:crypto");
 
 /** 「登录」端点（客户端启动同款 user-info）：活动福利的发放钩子挂在它上面 */
 const USER_INFO_PATH = "/userapi/v1/user-info";
+const CHECKIN_CARD_PATH = "/asset-operation/api/v1/checkin/card";
+const CHECKIN_CLAIM_PATH = "/asset-operation/api/v1/checkin/claim";
+// 上游业务码（与客户端约定一致）：登录态失效 / 不满足资格 / 处理中 / 身份服务不可用 / 已领取
+const CODE_UNAUTH = new Set([410000, 400000]);
+const CODE_NOT_ELIGIBLE = 650301;
+const CODE_PROCESSING = 650302;
+const CODE_IDENTITY_UNAVAILABLE = 650303;
+const CODE_ALREADY_CLAIMED = 650304;
+
+/** 每个请求独立带一个 X-Request-ID（uuid），与客户端一致 */
+function withRequestId(headers) {
+  return { ...headers, "x-request-id": crypto.randomUUID() };
+}
 
 /**
  * 签到主流程（纯协议函数）：
@@ -28,11 +42,11 @@ const USER_INFO_PATH = "/userapi/v1/user-info";
 async function checkin(env) {
   const { cfg, headers, httpJson } = env;
   const base = String(cfg.userapiBase || "").replace(/\/+$/, "");
-  const completeUrl = `${base}${cfg.taskCompletePath || "/autoclaw-proxy/proxy/autoclaw-task-complete"}`;
-  const r = await httpJson(completeUrl, {
+  const claimUrl = `${base}${cfg.checkinClaimPath || CHECKIN_CLAIM_PATH}`;
+  const r = await httpJson(claimUrl, {
     method: "POST",
-    headers,
-    body: JSON.stringify({ task_id: DAILY_SIGNIN_TASK_ID }),
+    headers: withRequestId(headers),
+    body: JSON.stringify({ client_request_id: crypto.randomUUID() }),
   }).catch((e) => {
     throw new Error(`签到请求失败：${String((e && e.message) || e).slice(0, 120)}`);
   });
@@ -45,43 +59,34 @@ async function checkin(env) {
   // 上游成功响应不带 code 时会被整条判成「签到失败」（守住 `if let Some(code)` 这点）。
   const hasCode = data.code !== undefined && data.code !== null;
   const code = Number(data.code);
-  if (hasCode && (code === 410000 || code === 400000)) return { ok: false, authError: true, message: "登录态已过期，无法签到" };
+  if (hasCode && CODE_UNAUTH.has(code)) return { ok: false, authError: true, message: "登录态已过期，无法签到" };
+  if (hasCode && code === CODE_ALREADY_CLAIMED) return { ok: true, already: true, message: "今天已签到" };
   if (hasCode && code !== 0) {
+    if (code === CODE_NOT_ELIGIBLE) return { ok: false, message: "今日不满足签到条件" };
+    if (code === CODE_PROCESSING) return { ok: false, message: "签到处理中，请稍后再试" };
+    if (code === CODE_IDENTITY_UNAVAILABLE) return { ok: false, message: "身份服务暂不可用，请稍后再试" };
     return { ok: false, message: String(data.msg || data.message || "签到失败") };
   }
   const d = data.data && typeof data.data === "object" ? data.data : {};
-  const rewardPoints = Number(d.reward_points) || 0;
-  const alreadyCompleted = d.already_completed === true;
-  const success = d.success === true;
-  // 本次真领到：拿到正积分，或上游明确 success 且不是「已领过」回执
-  const claimed = rewardPoints > 0 || (success && !alreadyCompleted);
-  if (claimed) {
-    const message = rewardPoints > 0 ? `签到成功，获得 ${rewardPoints} 积分` : "签到成功";
-    return { ok: true, message, credit: rewardPoints, reward: rewardPoints };
+  const result = String(d.result || "");
+  if (result !== "success" && result !== "partial_success") {
+    return { ok: false, message: "签到未领取" };
   }
-  if (alreadyCompleted) {
-    return { ok: true, already: true, message: "今天已签到", credit: rewardPoints, reward: rewardPoints };
+  const items = Array.isArray(d.items) ? d.items : [];
+  const reward = Number(d.claimed_amount) || 0;
+  const allReplayed = items.length > 0 && items.every((it) => it && it.replayed === true);
+  if (allReplayed) {
+    return { ok: true, already: true, message: "今天已签到", credit: reward, reward };
   }
-  // 未领到且非「已领过」：拉任务列表归因（只读辅助，失败不升级错误）
-  const hint = await taskListHint(env);
-  return { ok: false, message: hint ? `签到未领取（${hint}）` : "签到未领取" };
-}
-
-/** task-list 归因：仅用于失败分支解释「为什么没领到」；接口失败返回空串（不拼进用户消息） */
-async function taskListHint(env) {
-  const { cfg, headers, httpJson } = env;
-  try {
-    const base = String(cfg.userapiBase || "").replace(/\/+$/, "");
-    const r = await httpJson(`${base}${cfg.taskListPath || "/autoclaw-proxy/proxy/autoclaw-task-list"}`, {
-      method: "GET",
-      headers,
-    });
-    const data = r.data;
-    if (!r.ok || !data || Number(data.code) !== 0 || !Array.isArray(data.data)) return "";
-    const hit = data.data.find((t) => t && t.task_id === DAILY_SIGNIN_TASK_ID);
-    if (hit && hit.completed === true) return "任务列表显示今天已完成";
-  } catch { /* 辅助查询失败静默 */ }
-  return "";
+  const message =
+    result === "partial_success"
+      ? reward > 0
+        ? `签到部分成功，获得 ${reward} 积分`
+        : "签到部分成功"
+      : reward > 0
+        ? `签到成功，获得 ${reward} 积分`
+        : "签到成功";
+  return { ok: true, message, credit: reward, reward };
 }
 
 /**
@@ -108,29 +113,36 @@ async function triggerLoginActive(env) {
 }
 
 /**
- * 签到状态探测（只读）：task-list 里 daily_signin 的 completed 字段。
- * 列表拿不到 → unavailable（不是假装可领）；completed → already。
+ * 签到状态探测（只读）：GET checkin/card 的 claim_status / card_visible。
+ * 列表拿不到 / 活动未开放 → unavailable（不是假装可领）；claimed → already。
  */
 async function checkinStatus(env) {
   const { cfg, headers, httpJson } = env;
   try {
     const base = String(cfg.userapiBase || "").replace(/\/+$/, "");
-    const r = await httpJson(`${base}${cfg.taskListPath || "/autoclaw-proxy/proxy/autoclaw-task-list"}`, {
+    const r = await httpJson(`${base}${cfg.checkinCardPath || CHECKIN_CARD_PATH}`, {
       method: "GET",
-      headers,
+      headers: withRequestId(headers),
     });
     if (r.status === 401) return { authError: true, message: "登录态已过期" };
     const data = r.data;
-    if (!r.ok || !data || Number(data.code) !== 0 || !Array.isArray(data.data)) {
-      return { ok: false, unavailable: true, message: `任务列表 HTTP ${r.status}` };
+    if (!r.ok || !data || typeof data !== "object") {
+      return { ok: false, unavailable: true, message: `签到状态 HTTP ${r.status}` };
     }
-    const hit = data.data.find((t) => t && t.task_id === DAILY_SIGNIN_TASK_ID);
-    if (!hit) return { ok: false, unavailable: true, message: "任务列表无每日签到项" };
-    if (hit.completed === true) return { ok: true, already: true, message: "今天已签到" };
+    const hasCode = data.code !== undefined && data.code !== null;
+    const code = Number(data.code);
+    if (hasCode && CODE_UNAUTH.has(code)) return { authError: true, message: "登录态已过期" };
+    if (hasCode && code !== 0) {
+      return { ok: false, unavailable: true, message: String(data.msg || data.message || `签到状态码 ${code}`) };
+    }
+    const d = data.data && typeof data.data === "object" ? data.data : {};
+    if (d.card_visible !== true) return { ok: false, unavailable: true, message: "签到活动未开放" };
+    if (d.claim_status === "claimed") return { ok: true, already: true, message: "今天已签到" };
+    if (d.claim_status === "processing") return { ok: false, unavailable: true, message: "签到处理中，请稍后再试" };
     return { ok: true, claimable: true, message: "今日可签到" };
   } catch (e) {
-    return { ok: false, unavailable: true, message: `任务列表请求失败：${String((e && e.message) || e).slice(0, 120)}` };
+    return { ok: false, unavailable: true, message: `签到状态请求失败：${String((e && e.message) || e).slice(0, 120)}` };
   }
 }
 
-module.exports = { DAILY_SIGNIN_TASK_ID, USER_INFO_PATH, checkin, checkinStatus, taskListHint, triggerLoginActive };
+module.exports = { USER_INFO_PATH, CHECKIN_CARD_PATH, CHECKIN_CLAIM_PATH, checkin, checkinStatus, triggerLoginActive };
