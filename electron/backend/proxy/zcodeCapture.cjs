@@ -44,7 +44,7 @@ function jsStr(v) {
 function captchaHtml(sceneId, region, prefix, opts) {
   const o = opts || {};
   const verifyMode = String(o.verifyMode || "success");
-  const title = String(o.windowTitle || "ZCode 人机校验");
+  const title = String(o.windowTitle || "人机校验");
   return `<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"><title>${title}</title>
 <style>
   html,body{margin:0;background:#0f172a;color:#e2e8f0;font-family:system-ui,"PingFang SC","Microsoft YaHei UI",sans-serif;user-select:none}
@@ -80,6 +80,7 @@ function captchaHtml(sceneId, region, prefix, opts) {
   function submitParam(param){
     if (submitted || !param) return;
     submitted = true;
+    window.__rcVerifyDone = true;
     clearTimeout(timer);
     status("校验通过，正在完成领取…", "ok");
     detail("验证码核销完成，窗口即将自动关闭");
@@ -155,13 +156,119 @@ function captchaHtml(sceneId, region, prefix, opts) {
     if (VERIFY_MODE === "callback") {
       config.captchaVerifyCallback = function(param){
         var p = typeof param === "string" ? param : (param && JSON.stringify(param));
-        return window.__zcodeCaptchaVerify(p || "");
+        return window.__zcodeCaptchaVerify(p || "").then(function(res){
+          if (res && res.captchaResult) window.__rcVerifyDone = true;
+          return res;
+        });
       };
       config.onBizResultCallback = function(){ window.__zcodeCaptchaBizResult(); };
     }
     window.initAliyunCaptcha(config);
   }).catch(function(e){ fail(e && e.message || "验证码 SDK 初始化失败"); });
 </script></body></html>`;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const jitter = (min, max) => min + Math.random() * (max - min);
+
+/**
+ * 自动拖滑块（仅 sandbox 空白页里的阿里云滑块）：主进程直接发送可信鼠标事件，
+ * 走原生输入管线（isTrusted），不依赖被 contextIsolation 隔离的页面脚本。
+ * 成功由 SDK 的 captchaVerifyCallback 触发 onVerify 完成领取，这里只负责把滑块拖到终点。
+ */
+async function autoDragSlider(wc) {
+  const readState = async () => {
+    try {
+      return await wc.executeJavaScript(
+        `(() => {
+          const s = document.getElementById("aliyunCaptcha-sliding-slider");
+          const t = document.getElementById("aliyunCaptcha-sliding-text-box");
+          const r = document.getElementById("aliyunCaptcha-sliding-refresh");
+          const vis = (el) => !!(el && el.offsetWidth > 0 && getComputedStyle(el).visibility !== "hidden");
+          const inside = window.__rcVerifyDone === true;
+          if (!s || !t) return { inside, slider: false, refresh: false };
+          const a = s.getBoundingClientRect(), b = t.getBoundingClientRect();
+          return {
+            inside,
+            slider: vis(s),
+            refresh: vis(r),
+            sx: a.x + a.width / 2, sy: a.y + a.height / 2,
+            ex: b.x + b.width + 8, vw: window.innerWidth
+          };
+        })()`,
+        true
+      );
+    } catch {
+      return null;
+    }
+  };
+  const mv = (x, y, buttons) => {
+    try {
+      wc.sendInputEvent({ type: "mouseMove", x: Math.round(x), y: Math.round(y), button: "left", buttons: buttons === undefined ? 0 : buttons });
+    } catch {
+      /* 忽略 */
+    }
+  };
+  // 等滑块出现（无感验证若直接通过则 __rcVerifyDone 会置位）
+  let st = null;
+  for (let i = 0; i < 100; i++) {
+    st = await readState();
+    if (!st || st.inside) return; // 已通过 → 交给回调收口
+    if (st.slider) break;
+    await sleep(150);
+  }
+  if (!st || !st.slider) return;
+  await sleep(jitter(700, 1200)); // 等弹窗动画稳定，避免抓到还在移动的滑块
+  for (let drag = 1; drag <= 3; drag++) {
+    st = await readState();
+    if (!st || st.inside) return;
+    if (drag > 1) {
+      if (!st.refresh) break;
+      try {
+        wc.executeJavaScript(`document.getElementById("aliyunCaptcha-sliding-refresh")?.click()`, true);
+      } catch {
+        /* 忽略 */
+      }
+      await sleep(jitter(500, 900));
+      st = await readState();
+      if (!st || !st.slider) break;
+    }
+    const { sx, sy, ex: rawEx, vw } = st;
+    const ex = Math.min(rawEx, vw - 3);
+    mv(sx - jitter(20, 55), sy + jitter(-5, 5), 0);
+    await sleep(jitter(120, 260));
+    mv(sx, sy, 0);
+    await sleep(jitter(80, 160));
+    try {
+      wc.sendInputEvent({ type: "mouseDown", x: Math.round(sx), y: Math.round(sy), button: "left", clickCount: 1, buttons: 1 });
+    } catch {
+      /* 忽略 */
+    }
+    await sleep(jitter(55, 110));
+    const steps = 64;
+    for (let i = 1; i <= steps; i++) {
+      const p = i / steps;
+      const eased = 1 - (1 - p) ** 2.2;
+      const x = sx + (ex - sx) * eased;
+      const y = sy + Math.sin(p * Math.PI * 3) * 0.65 + jitter(-0.25, 0.25);
+      mv(x, y, 1);
+      await sleep(12 + Math.random() * 18 + p * 8);
+    }
+    mv(ex, sy, 1);
+    await sleep(jitter(160, 240));
+    try {
+      wc.sendInputEvent({ type: "mouseUp", x: Math.round(ex), y: Math.round(sy), button: "left", clickCount: 1, buttons: 0 });
+    } catch {
+      /* 忽略 */
+    }
+    // 等这次拖动的结果（成功会触发 __rcVerifyDone / onVerify）
+    for (let i = 0; i < 120; i++) {
+      const cur = await readState();
+      if (!cur || cur.inside) return;
+      if (cur.slider === false) break; // 滑块消失 = 验证完成或失败重载
+      await sleep(150);
+    }
+  }
 }
 
 /**
@@ -180,13 +287,16 @@ function solveCaptcha(cfg, opts) {
   // electron API 只在桌面路径可达（上方守卫已拦截 headless），惰性 require 让本文件在容器内可安全加载
   const { BrowserWindow, ipcMain } = require("electron");
   if (pending) {
-    return pending.then(() => solveCaptcha(cfg, opts), () => solveCaptcha(cfg, opts)); // 排队：前一个结束后接着跑
+    return pending.then(
+      () => solveCaptcha(cfg, opts),
+      () => solveCaptcha(cfg, opts)
+    ); // 排队：前一个结束后接着跑
   }
   const auto = !!(opts && opts.auto);
   const forceShow = !auto && !!(opts && opts.forceShow);
   const run = new Promise((resolve) => {
     const verifyMode = String((cfg && cfg.verifyMode) || "success");
-    const winTitle = verifyMode === "callback" ? "小浣熊人机校验（阿里云验证码）" : "ZCode 人机校验（阿里云验证码）";
+    const winTitle = "人机校验";
     const win = new BrowserWindow({
       width: 440,
       height: 380,
@@ -205,7 +315,11 @@ function solveCaptcha(cfg, opts) {
       },
     });
     if (forceShow) {
-      try { win.focus(); } catch { /* 忽略 */ }
+      try {
+        win.focus();
+      } catch {
+        /* 忽略 */
+      }
     }
     let settled = false;
     let claimResult = null;
@@ -218,9 +332,23 @@ function solveCaptcha(cfg, opts) {
       settled = true;
       if (showTimer) clearTimeout(showTimer);
       if (watchdog) clearTimeout(watchdog);
-      try { ipcMain.removeAllListeners("zcode-captcha-submit"); ipcMain.removeAllListeners("zcode-captcha-fail"); ipcMain.removeAllListeners("zcode-captcha-biz-result"); } catch { /* 已清 */ }
-      try { ipcMain.removeHandler("zcode-captcha-verify"); } catch { /* 已清 */ }
-      try { if (!win.isDestroyed()) win.destroy(); } catch { /* 已关 */ }
+      try {
+        ipcMain.removeAllListeners("zcode-captcha-submit");
+        ipcMain.removeAllListeners("zcode-captcha-fail");
+        ipcMain.removeAllListeners("zcode-captcha-biz-result");
+      } catch {
+        /* 已清 */
+      }
+      try {
+        ipcMain.removeHandler("zcode-captcha-verify");
+      } catch {
+        /* 已清 */
+      }
+      try {
+        if (!win.isDestroyed()) win.destroy();
+      } catch {
+        /* 已关 */
+      }
       resolve(result);
     };
     // 总体看门狗：等的是外部网络 + 用户操作，两者都不可控——超时强制失败关窗，
@@ -232,10 +360,29 @@ function solveCaptcha(cfg, opts) {
       }
       done({ ok: false, message: `人机校验超时（${Math.round(SOLVE_WATCHDOG_MS / 1000)}s 未完成），窗口已自动关闭，请重试` });
     }, SOLVE_WATCHDOG_MS);
-    // 非强制显示时，先等 1.2s 尝试无感；未完成则转显示（自动模式也显示，便于手动完成滑块）
+    // 非强制显示时，先等 1.2s 尝试无感验证；自动模式改走「屏外自动拖滑块」，
+    // 手动模式才显示窗口让用户亲自拖
     if (!forceShow) {
       showTimer = setTimeout(() => {
-        try { if (!win.isDestroyed() && !settled) { win.show(); win.focus(); } } catch { /* 已关 */ }
+        if (settled || win.isDestroyed()) return;
+        if (auto) {
+          // 自动拖：窗口移到屏外显示（保证 SDK 正常渲染滑块），用户看不到，不弹窗
+          try {
+            win.setPosition(-4000, -4000);
+            win.showInactive();
+            win.setSkipTaskbar(true);
+          } catch {
+            /* 忽略 */
+          }
+          autoDragSlider(win.webContents).catch(() => {});
+        } else {
+          try {
+            win.show();
+            win.focus();
+          } catch {
+            /* 已关 */
+          }
+        }
       }, 1200);
     }
     ipcMain.once("zcode-captcha-submit", (_e, param) => {

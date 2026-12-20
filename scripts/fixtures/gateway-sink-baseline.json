@@ -470,7 +470,7 @@
     "id": "unknown-model",
     "desc": "模型无人拥有且没配有回退 → 400 并在提示里列出可用模型",
     "status": 400,
-    "body": "{\"error\":{\"message\":\"模型 \\\"no-such-model\\\" 不在任何渠道目录中。可用模型：DeepSeek-V4-Pro-Official, deepseek-v4.1-flash, qwen3.8-max, qwen3.8-flash, minimax-m3, glm-5.3, hy3, raccoon-chat-ml-5-5, deepseek-ai/DeepSeek-V4.1-Flash, ZhipuAI/GLM-5.3-Flash, deepseek-v4-pro, deepseek-v4-flash, glm-5.2, kimi-k3, glm-5.3-flash, dfmodel, qfmodel, cline-free/deepseek-v4.1-flash, cline-pass/kimi-k3\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"model_not_found\"}}",
+    "body": "{\"error\":{\"message\":\"模型 \\\"no-such-model\\\" 不在任何渠道目录中。可用模型：DeepSeek-V4-Pro-Official, deepseek-v4.1-flash, qwen3.8-max, qwen3.8-flash, minimax-m3, glm-5.3, hy4flash-free, raccoon-chat-ml-5-5, deepseek-ai/DeepSeek-V4.1-Flash, ZhipuAI/GLM-5.3-Flash, deepseek-v4-pro, deepseek-v4-flash, glm-5.2, kimi-k3, glm-5.3-flash, dfmodel, qfmodel, cline-free/deepseek-v4.1-flash, cline-pass/kimi-k3\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"model_not_found\"}}",
     "followups": [],
     "coolLog": [],
     "pickLog": [],

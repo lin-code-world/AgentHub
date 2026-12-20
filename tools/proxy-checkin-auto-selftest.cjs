@@ -196,7 +196,7 @@ if (index && typeof index.checkinPlannedAt === "function" && typeof index.checki
 console.log("5. 接线");
 const idx = read("electron/backend/proxy/index.cjs");
 ok("poolView 输出 checkinAuto 规则", /checkinAuto: \{ enabled: !!\(rule && rule\.enabled\)/.test(idx));
-ok("IPC proxy_checkin_auto_set 已注册", /ipcMain\.handle\("proxy_checkin_auto_set"/.test(idx));
+ok("IPC proxy_checkin_auto_set 已注册", /ipcMain\.handle\(\s*"proxy_checkin_auto_set"/.test(idx));
 ok("poolView 读的是按渠道规则", /settings\(\)\.checkinAutoRules/.test(idx));
 ok("checkinBatch 落今日签到记录", /store\.noteCheckin\(acc\.id, r, useAct\)/.test(idx) && /store\.noteCheckin\(acc\.id, \{ ok: false, message: msg \}, useAct\)/.test(idx));
 ok("tick 遍历渠道规则（per-channel 当日标记）", /lastAutoCheckinDay\[channel\] = dueKey;/.test(idx) && /for \(const \[channel, rule\] of Object\.entries\(rules\)\)/.test(idx));
@@ -205,7 +205,7 @@ ok("tick 串行跑渠道（互斥不被并行拒掉）", /autoRunning/.test(idx)
 const pre = read("electron/preload.cjs");
 ok("preload 白名单含 proxy_checkin_auto_set", /"proxy_checkin_auto_set"/.test(pre));
 const cfgSrc = read("electron/backend/config.cjs");
-ok("config.cjs 导出归一化工具", /normalizeHm, normalizeJitter/.test(cfgSrc));
+ok("config.cjs 导出归一化工具", /normalizeHm,\s*normalizeJitter/.test(cfgSrc));
 ok("config.cjs 含旧配置迁移段", /delete merged\.proxy\.checkinAuto;/.test(cfgSrc));
 const view = read("src/views/proxy/ProxyAgentsView.vue");
 ok("号池页有自动签到设置弹窗", /autoDlg/.test(view) && /saveAutoCheckin/.test(view));

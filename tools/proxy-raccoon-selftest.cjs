@@ -55,7 +55,7 @@ process.on("exit", () => {
 // ---- fetch stub：记录调用顺序 + 按路由返回 ----
 const realFetch = global.fetch;
 let stubRoutes = []; // [{ urlPart, method, status, body }]
-let stubCalls = [];  // [{ seq, url, method, headers }]
+let stubCalls = []; // [{ seq, url, method, headers }]
 let stubSeq = 0;
 
 function installStub() {
@@ -64,7 +64,7 @@ function installStub() {
   global.fetch = async (url, opts) => {
     const u = String(url);
     const method = String((opts && opts.method) || "GET").toUpperCase();
-    stubCalls.push({ seq: ++stubSeq, url: u, method, headers: (opts && opts.headers) || {}, body: (opts && typeof opts.body === "string" ? opts.body : "") });
+    stubCalls.push({ seq: ++stubSeq, url: u, method, headers: (opts && opts.headers) || {}, body: opts && typeof opts.body === "string" ? opts.body : "" });
     for (const r of stubRoutes) {
       if (r.method === method && u.includes(r.urlPart)) {
         return new Response(JSON.stringify(r.body), { status: r.status, headers: { "Content-Type": "application/json" } });
@@ -248,18 +248,56 @@ async function T(name, fn) {
       const nodes = new Map();
       page.document = {
         getElementById(id) {
-          if (!nodes.has(id)) nodes.set(id, { textContent: "", className: "", focus() {}, click() { this.clicked = (this.clicked || 0) + 1; } });
+          if (!nodes.has(id))
+            nodes.set(id, {
+              textContent: "",
+              className: "",
+              focus() {},
+              click() {
+                this.clicked = (this.clicked || 0) + 1;
+              },
+            });
           return nodes.get(id);
         },
         createElement: () => ({ remove() {} }),
-        head: { appendChild: (script) => { page.__aliyunConfigAtLoad = page.AliyunCaptchaConfig ? JSON.parse(JSON.stringify(page.AliyunCaptchaConfig)) : null; script.onload(); } },
+        head: {
+          appendChild: (script) => {
+            page.__aliyunConfigAtLoad = page.AliyunCaptchaConfig ? JSON.parse(JSON.stringify(page.AliyunCaptchaConfig)) : null;
+            script.onload();
+          },
+        },
       };
-      page.initAliyunCaptcha = (config) => { sdkConfig = config; };
+      page.initAliyunCaptcha = (config) => {
+        sdkConfig = config;
+      };
       class BrowserWindow extends EventEmitter {
-        constructor(options) { super(); win = this; this.webContents = new EventEmitter(); this.destroyed = false; this.shown = false; this.options = options || {}; }
-        isDestroyed() { return this.destroyed; }
-        destroy() { this.destroyed = true; this.emit("closed"); }
-        show() { this.shown = true; }
+        constructor(options) {
+          super();
+          win = this;
+          this.webContents = new EventEmitter();
+          this.destroyed = false;
+          this.shown = false;
+          this.options = options || {};
+        }
+        isDestroyed() {
+          return this.destroyed;
+        }
+        destroy() {
+          this.destroyed = true;
+          this.emit("closed");
+        }
+        show() {
+          this.shown = true;
+        }
+        showInactive() {
+          this.shownInactive = true;
+        }
+        setPosition(x, y) {
+          this.position = [x, y];
+        }
+        setSkipTaskbar(v) {
+          this.skipTaskbar = v;
+        }
         focus() {}
         async loadURL(url) {
           const html = decodeURIComponent(url.slice(url.indexOf(",") + 1));
@@ -267,8 +305,13 @@ async function T(name, fn) {
         }
       }
       const electron = {
-        BrowserWindow, ipcMain,
-        contextBridge: { exposeInMainWorld: (name, fn) => { page[name] = fn; } },
+        BrowserWindow,
+        ipcMain,
+        contextBridge: {
+          exposeInMainWorld: (name, fn) => {
+            page[name] = fn;
+          },
+        },
         ipcRenderer: {
           send: (name, ...args) => ipcMain.emit(name, { sender: win.webContents }, ...args),
           invoke: async (name, ...args) => {
@@ -279,24 +322,32 @@ async function T(name, fn) {
       };
       const base = path.resolve(__dirname, "../electron/backend/proxy");
       const mod = { exports: {} };
-      const req = (name) => name === "electron" ? electron : name === "./platform/index.cjs" ? { isElectron: true } : require(name);
+      const req = (name) => (name === "electron" ? electron : name === "./platform/index.cjs" ? { isElectron: true } : require(name));
       vm.runInNewContext(fs.readFileSync(path.join(base, "zcodeCapturePreload.cjs"), "utf8"), { require: req });
       vm.runInNewContext(fs.readFileSync(path.join(base, "zcodeCapture.cjs"), "utf8"), { require: req, module: mod, __dirname: base, setTimeout, clearTimeout, console });
       const result = mod.exports.solveCaptcha(cfg, opts);
       await Promise.resolve();
       return { win, sdkConfig, result, handlers, nodes, page };
     }
-    let finish, called = 0;
+    let finish,
+      called = 0;
     const claimResult = { ok: true, claimed: true, credit: 300 };
-    const current = await openCaptcha({ sceneId: "test", verifyMode: "callback", region: "cn", prefix: "hk1r5l" }, { onVerify: async (param) => {
-      called++;
-      if (called === 1) {
-        assert.strictEqual(param, "bad-param");
-        return { ok: false, needCaptcha: true, message: "人机校验未通过，请重试" };
+    const current = await openCaptcha(
+      { sceneId: "test", verifyMode: "callback", region: "cn", prefix: "hk1r5l" },
+      {
+        onVerify: async (param) => {
+          called++;
+          if (called === 1) {
+            assert.strictEqual(param, "bad-param");
+            return { ok: false, needCaptcha: true, message: "人机校验未通过，请重试" };
+          }
+          assert.strictEqual(param, "cap-test");
+          return new Promise((resolve) => {
+            finish = resolve;
+          });
+        },
       }
-      assert.strictEqual(param, "cap-test");
-      return new Promise((resolve) => { finish = resolve; });
-    } });
+    );
     try {
       assert.strictEqual(current.sdkConfig.slideStyle.width, 320, "滑块宽度应对齐官方 320");
       assert.strictEqual(current.sdkConfig.slideStyle.height, 40, "滑块高度应对齐官方 40");
@@ -307,7 +358,10 @@ async function T(name, fn) {
       current.sdkConfig.onBizResultCallback(false);
       assert.strictEqual(current.win.destroyed, false, "验证码未通过时应允许在当前窗口重试");
       let replied = false;
-      const reply = current.sdkConfig.captchaVerifyCallback("cap-test").then((v) => { replied = true; return v; });
+      const reply = current.sdkConfig.captchaVerifyCallback("cap-test").then((v) => {
+        replied = true;
+        return v;
+      });
       await Promise.resolve();
       await Promise.resolve();
       assert.strictEqual(called, 2, "每次验证码回调都应提交领取");
@@ -319,16 +373,26 @@ async function T(name, fn) {
       current.sdkConfig.onBizResultCallback(true);
       assert.deepStrictEqual((await current.result).claimResult, claimResult);
       assert.strictEqual(current.handlers.size, 0, "关窗后清理异步处理函数");
-    } finally { current.win.destroy(); await current.result; }
+    } finally {
+      current.win.destroy();
+      await current.result;
+    }
     const legacy = await openCaptcha({ sceneId: "zcode-test" });
     try {
       assert.strictEqual(legacy.sdkConfig.captchaVerifyCallback, undefined);
       legacy.sdkConfig.success("zcode-param");
       assert.strictEqual((await legacy.result).verifyParam, "zcode-param");
-    } finally { legacy.win.destroy(); await legacy.result; }
+    } finally {
+      legacy.win.destroy();
+      await legacy.result;
+    }
     const auto = await openCaptcha({ sceneId: "test", verifyMode: "callback" }, { auto: true, onVerify: async () => ({ ok: false, needCaptcha: true, message: "需要滑块" }) });
     try {
-      auto.sdkConfig.getInstance({ show() { throw new Error("回调模式不得强制显示滑块"); } });
+      auto.sdkConfig.getInstance({
+        show() {
+          throw new Error("回调模式不得强制显示滑块");
+        },
+      });
       assert.strictEqual(auto.nodes.get("cap-btn").clicked, 1, "应点击触发按钮让 SDK 自行决定是否弹滑块");
       assert.strictEqual(auto.win.shown, false, "自动模式不得显示验证窗口");
       assert.strictEqual(auto.win.options.show, false, "自动模式构造窗口时也必须隐藏");
@@ -339,10 +403,17 @@ async function T(name, fn) {
       assert.strictEqual(ar.ok, false);
       assert.strictEqual(ar.needCaptcha, true, "需要滑块时应如实返回 needCaptcha");
       assert.strictEqual(ar.skipped, true, "自动模式应及时收口并标记跳过");
-    } finally { auto.win.destroy(); await auto.result; }
+    } finally {
+      auto.win.destroy();
+      await auto.result;
+    }
     const autoOk = await openCaptcha({ sceneId: "test", verifyMode: "callback" }, { auto: true, onVerify: async () => ({ ok: true, claimed: true, credit: 300 }) });
     try {
-      autoOk.sdkConfig.getInstance({ show() { throw new Error("回调模式不得强制显示滑块"); } });
+      autoOk.sdkConfig.getInstance({
+        show() {
+          throw new Error("回调模式不得强制显示滑块");
+        },
+      });
       const reply = await autoOk.sdkConfig.captchaVerifyCallback("cap-ok");
       assert.deepStrictEqual(JSON.parse(JSON.stringify(reply)), { captchaResult: true, bizResult: true });
       autoOk.sdkConfig.onBizResultCallback(true);
@@ -350,13 +421,26 @@ async function T(name, fn) {
       assert.strictEqual(okResult.ok, true);
       assert.strictEqual(okResult.claimResult.claimed, true);
       assert.strictEqual(autoOk.win.shown, false, "无感通过时也不能显示验证窗口");
-    } finally { autoOk.win.destroy(); await autoOk.result; }
+    } finally {
+      autoOk.win.destroy();
+      await autoOk.result;
+    }
     const autoShow = await openCaptcha({ sceneId: "test", verifyMode: "callback" }, { auto: true, onVerify: async () => ({ ok: true }) });
     try {
-      autoShow.sdkConfig.getInstance({ show() { throw new Error("回调模式不得强制显示滑块"); } });
+      autoShow.sdkConfig.getInstance({
+        show() {
+          throw new Error("回调模式不得强制显示滑块");
+        },
+      });
       await new Promise((resolve) => setTimeout(resolve, 1300));
-      assert.strictEqual(autoShow.win.shown, true, "自动模式无感未立即通过时应显示验证窗口等待人工");
-    } finally { autoShow.win.destroy(); await autoShow.result; }
+      // 自动模式无感未过走屏外自动拖：不向用户弹窗（shown=false），窗口移到屏外 + 跳过任务栏
+      assert.strictEqual(autoShow.win.shown, false, "自动模式不得向用户显示验证窗口");
+      assert.deepStrictEqual(autoShow.win.position, [-4000, -4000], "自动拖窗口应移到屏外");
+      assert.strictEqual(autoShow.win.skipTaskbar, true, "自动拖窗口应跳过任务栏");
+    } finally {
+      autoShow.win.destroy();
+      await autoShow.result;
+    }
   });
 
   await T("T10 ZCode success 返回验证码参数后继续完成领取", async () => {
@@ -430,4 +514,7 @@ async function T(name, fn) {
     console.log("[OK] 全部通过");
   }
   process.exit(process.exitCode || 0);
-})().catch((e) => { console.error(e); process.exit(1); });
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
