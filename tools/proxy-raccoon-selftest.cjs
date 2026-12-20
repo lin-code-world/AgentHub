@@ -243,20 +243,32 @@ async function T(name, fn) {
       ipcMain.handle = (name, fn) => handlers.set(name, fn);
       ipcMain.removeHandler = (name) => handlers.delete(name);
       let win, sdkConfig;
-      const page = { console, setTimeout, clearTimeout, innerWidth: 440 };
+      // 自动拖滑块的行为断言：记录主进程发出的鼠标事件，并模拟一个可拖动的滑块
+      const inputEvents = [];
+      const page = { console, setTimeout, clearTimeout, innerWidth: 440, __sliderX: 20 };
       page.window = page;
+      page.getComputedStyle = () => ({ visibility: "visible", opacity: "1" });
       const nodes = new Map();
       page.document = {
         getElementById(id) {
-          if (!nodes.has(id))
-            nodes.set(id, {
+          if (!nodes.has(id)) {
+            const el = {
               textContent: "",
               className: "",
               focus() {},
               click() {
                 this.clicked = (this.clicked || 0) + 1;
               },
-            });
+            };
+            if (id === "aliyunCaptcha-sliding-slider") {
+              el.offsetWidth = 40;
+              el.getBoundingClientRect = () => ({ x: page.__sliderX, y: 100, width: 40, height: 40 });
+            } else if (id === "aliyunCaptcha-sliding-text-box") {
+              el.offsetWidth = 300;
+              el.getBoundingClientRect = () => ({ x: 20, y: 150, width: 300, height: 40 });
+            }
+            nodes.set(id, el);
+          }
           return nodes.get(id);
         },
         createElement: () => ({ remove() {} }),
@@ -274,7 +286,18 @@ async function T(name, fn) {
         constructor(options) {
           super();
           win = this;
+          this.inputEvents = inputEvents;
           this.webContents = new EventEmitter();
+          // 自动拖滑块：页面脚本在 mock DOM 上求值，鼠标事件记录后模拟滑块跟随
+          this.webContents.executeJavaScript = async (code) => vm.runInNewContext(String(code), page);
+          this.webContents.sendInputEvent = (ev) => {
+            inputEvents.push({ ...ev, t: Date.now() });
+            if (ev.type === "mouseMove" && Number(ev.buttons) === 1) {
+              page.__sliderX = Math.max(20, Math.min(Number(ev.x) - 20, 280));
+            } else if (ev.type === "mouseUp") {
+              page.__rcVerifyDone = true;
+            }
+          };
           this.destroyed = false;
           this.shown = false;
           this.options = options || {};
@@ -327,7 +350,7 @@ async function T(name, fn) {
       vm.runInNewContext(fs.readFileSync(path.join(base, "zcodeCapture.cjs"), "utf8"), { require: req, module: mod, __dirname: base, setTimeout, clearTimeout, console });
       const result = mod.exports.solveCaptcha(cfg, opts);
       await Promise.resolve();
-      return { win, sdkConfig, result, handlers, nodes, page };
+      return { win, sdkConfig, result, handlers, nodes, page, inputEvents };
     }
     let finish,
       called = 0;
@@ -440,6 +463,34 @@ async function T(name, fn) {
     } finally {
       autoShow.win.destroy();
       await autoShow.result;
+    }
+
+    // 自动拖滑块的轨迹：加速-巡航-减速 + 末端过冲回拉 + 按下/松手停顿
+    const autoDrag = await openCaptcha({ sceneId: "drag-test", verifyMode: "callback" }, { auto: true });
+    try {
+      autoDrag.sdkConfig.getInstance({ show() {} });
+      for (let i = 0; i < 80 && !autoDrag.inputEvents.some((e) => e.type === "mouseUp"); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      const evs = autoDrag.inputEvents;
+      const down = evs.find((e) => e.type === "mouseDown");
+      const up = evs.find((e) => e.type === "mouseUp");
+      const moves = evs.filter((e) => e.type === "mouseMove" && Number(e.buttons) === 1);
+      assert.ok(down, "自动拖应发出按下事件");
+      assert.ok(up, "自动拖应发出松手事件");
+      assert.ok(moves.length >= 48, "拖动过程应有足够多的轨迹点，实际=" + moves.length);
+      assert.ok(moves[0].t - down.t >= 40, "按下后应停顿再拖动");
+      assert.ok(up.t - moves[moves.length - 1].t >= 90, "松手前应停顿");
+      const xs = moves.map((e) => Number(e.x));
+      const peak = Math.max(...xs);
+      const peakIdx = xs.indexOf(peak);
+      for (let i = 1; i <= peakIdx; i++) assert.ok(xs[i] >= xs[i - 1], `拖动主段应单调向右（第 ${i} 点 ${xs[i]} < ${xs[i - 1]}）`);
+      for (let i = peakIdx + 1; i < xs.length; i++) assert.ok(xs[i] <= xs[i - 1], `过冲后应回拉（第 ${i} 点 ${xs[i]} > ${xs[i - 1]}）`);
+      assert.ok(peak > 328, "末端应过冲到轨道终点之外，实际峰值=" + peak);
+      assert.strictEqual(xs[xs.length - 1], 328, "回拉后应停在轨道终点");
+    } finally {
+      autoDrag.win.destroy();
+      await autoDrag.result;
     }
   });
 

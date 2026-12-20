@@ -19,7 +19,8 @@
 // 托底设计（卡顿审查 R1）：这个窗口等待的是「外部网络 + 用户操作」两类不可控事件，
 // 任何一环挂起都不能让 solveCaptcha 的 Promise 永不 settle（渲染端 busy 会随之永久卡死）：
 //   ① 页面内 SDK 脚本 15s 加载超时 —— o.alicdn.com 挂起/被劫持时按失败收口；
-//   ② 主进程 120s 总体看门狗 —— 用户放着窗口不管 / SDK 回调全丢时强制失败关窗；
+//   ② 主进程总体看门狗 —— 手动 120s（用户放着窗口不管 / SDK 回调全丢时强制失败关窗），
+//      自动 60s（无人值守，没人等窗口，卡住只让后面的账号白等）；
 //   ③ render-process-gone / unresponsive —— 沙箱页崩溃或死循环时立刻失败。
 "use strict";
 const platform = require("./platform/index.cjs");
@@ -31,6 +32,10 @@ let pending = null;
 const SDK_LOAD_TIMEOUT_MS = 15000;
 /** 总体看门狗（主进程）：从开窗到收参的最大时长，覆盖用户手动过码的操作时间 */
 const SOLVE_WATCHDOG_MS = 120000;
+/** 自动模式看门狗：无人值守，没人等窗口，卡住只让后面的账号白等 */
+const AUTO_SOLVE_WATCHDOG_MS = 60000;
+/** 自动拖滑块最多尝试次数（每次失败点刷新换一题） */
+const DRAG_MAX_ATTEMPTS = 3;
 
 /** 内联 <script> 插值用：JSON.stringify 不转义 /，上游 captcha 配置若含 </script>
  *  会终止脚本元素在页内执行任意 JS——`<` 统一转 \u003c（值语义不变） */
@@ -171,12 +176,42 @@ function captchaHtml(sceneId, region, prefix, opts) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const jitter = (min, max) => min + Math.random() * (max - min);
 
+/** 拖动速度曲线：加速 20% → 巡航 55% → 减速 25%，返回 steps 个 0..1 的归一化位移 */
+function dragProfile(steps) {
+  const speeds = [];
+  let sum = 0;
+  for (let i = 1; i <= steps; i++) {
+    const p = i / steps;
+    let speed;
+    if (p < 0.2) speed = 0.35 + 0.65 * (p / 0.2);
+    else if (p < 0.75) speed = 1;
+    else speed = Math.max(0.12, 1 - 0.88 * ((p - 0.75) / 0.25));
+    speeds.push(speed);
+    sum += speed;
+  }
+  let acc = 0;
+  return speeds.map((s) => (acc += s / sum));
+}
+
+/** 验证码相关日志：日志本身失败不影响校验主流程 */
+function captchaLog(stage, detail) {
+  try {
+    platform.log("log", "[captcha] " + stage, detail);
+  } catch {
+    /* 日志失败不影响校验 */
+  }
+}
+
 /**
  * 自动拖滑块（仅 sandbox 空白页里的阿里云滑块）：主进程直接发送可信鼠标事件，
  * 走原生输入管线（isTrusted），不依赖被 contextIsolation 隔离的页面脚本。
  * 成功由 SDK 的 captchaVerifyCallback 触发 onVerify 完成领取，这里只负责把滑块拖到终点。
+ *
+ * 拖动节奏按真人习惯做：按下后短暂停顿 → 加速 → 中段巡航 → 末端减速 → 过冲再回拉 →
+ * 松手前停顿。步数、每步间隔、过冲距离都带随机，避免轨迹过于规整被风控判成脚本。
  */
 async function autoDragSlider(wc) {
+  const log = captchaLog;
   const readState = async () => {
     try {
       return await wc.executeJavaScript(
@@ -184,7 +219,11 @@ async function autoDragSlider(wc) {
           const s = document.getElementById("aliyunCaptcha-sliding-slider");
           const t = document.getElementById("aliyunCaptcha-sliding-text-box");
           const r = document.getElementById("aliyunCaptcha-sliding-refresh");
-          const vis = (el) => !!(el && el.offsetWidth > 0 && getComputedStyle(el).visibility !== "hidden");
+          const vis = (el) => {
+            if (!el || el.offsetWidth <= 0) return false;
+            const cs = getComputedStyle(el);
+            return cs.visibility !== "hidden" && Number(cs.opacity) > 0.05;
+          };
           const inside = window.__rcVerifyDone === true;
           if (!s || !t) return { inside, slider: false, refresh: false };
           const a = s.getBoundingClientRect(), b = t.getBoundingClientRect();
@@ -193,6 +232,7 @@ async function autoDragSlider(wc) {
             slider: vis(s),
             refresh: vis(r),
             sx: a.x + a.width / 2, sy: a.y + a.height / 2,
+            sxNow: a.x, trackX: b.x,
             ex: b.x + b.width + 8, vw: window.innerWidth
           };
         })()`,
@@ -209,6 +249,20 @@ async function autoDragSlider(wc) {
       /* 忽略 */
     }
   };
+  const down = (x, y) => {
+    try {
+      wc.sendInputEvent({ type: "mouseDown", x: Math.round(x), y: Math.round(y), button: "left", clickCount: 1, buttons: 1 });
+    } catch {
+      /* 忽略 */
+    }
+  };
+  const up = (x, y) => {
+    try {
+      wc.sendInputEvent({ type: "mouseUp", x: Math.round(x), y: Math.round(y), button: "left", clickCount: 1, buttons: 0 });
+    } catch {
+      /* 忽略 */
+    }
+  };
   // 等滑块出现（无感验证若直接通过则 __rcVerifyDone 会置位）
   let st = null;
   for (let i = 0; i < 100; i++) {
@@ -217,63 +271,109 @@ async function autoDragSlider(wc) {
     if (st.slider) break;
     await sleep(150);
   }
-  if (!st || !st.slider) return;
-  await sleep(jitter(700, 1200)); // 等弹窗动画稳定，避免抓到还在移动的滑块
-  for (let drag = 1; drag <= 3; drag++) {
+  if (!st || !st.slider) {
+    log("未找到滑块", { reason: "滑块未出现" });
+    return;
+  }
+  // 等弹窗动画稳定：滑块位置连续两次一致才动手，避免抓到还在移动的滑块
+  for (let i = 0; i < 20; i++) {
+    const before = st.sxNow;
+    await sleep(jitter(120, 220));
+    st = await readState();
+    if (!st || !st.slider || st.inside) return;
+    if (Math.abs(st.sxNow - before) < 1.5) break;
+  }
+  for (let drag = 1; drag <= DRAG_MAX_ATTEMPTS; drag++) {
     st = await readState();
     if (!st || st.inside) return;
     if (drag > 1) {
-      if (!st.refresh) break;
+      if (!st.refresh) {
+        log("重试中止", { attempt: drag, reason: "无刷新按钮" });
+        return;
+      }
+      log("点击刷新换一题", { attempt: drag });
       try {
         wc.executeJavaScript(`document.getElementById("aliyunCaptcha-sliding-refresh")?.click()`, true);
       } catch {
         /* 忽略 */
       }
       await sleep(jitter(500, 900));
-      st = await readState();
-      if (!st || !st.slider) break;
+      // 刷新后等滑块重新出现并稳定，别抓到还在移动的滑块
+      for (let i = 0; i < 30; i++) {
+        st = await readState();
+        if (!st || st.inside) return;
+        if (st.slider) break;
+        await sleep(120);
+      }
+      if (!st || !st.slider) {
+        log("刷新后滑块未出现", { attempt: drag });
+        return;
+      }
+      const before = st.sxNow;
+      for (let i = 0; i < 15; i++) {
+        await sleep(jitter(100, 180));
+        st = await readState();
+        if (!st || !st.slider) return;
+        if (Math.abs(st.sxNow - before) < 1.5 && st.sxNow <= st.trackX + 2) break;
+      }
     }
     const { sx, sy, ex: rawEx, vw } = st;
     const ex = Math.min(rawEx, vw - 3);
+    const overshoot = jitter(2, 6);
+    const target = ex + overshoot;
+    // 先移到滑块左侧，再回到滑块中心——真人不会瞬移到按下点
     mv(sx - jitter(20, 55), sy + jitter(-5, 5), 0);
     await sleep(jitter(120, 260));
     mv(sx, sy, 0);
     await sleep(jitter(80, 160));
-    try {
-      wc.sendInputEvent({ type: "mouseDown", x: Math.round(sx), y: Math.round(sy), button: "left", clickCount: 1, buttons: 1 });
-    } catch {
-      /* 忽略 */
-    }
-    await sleep(jitter(55, 110));
-    const steps = 64;
-    for (let i = 1; i <= steps; i++) {
-      const p = i / steps;
-      const eased = 1 - (1 - p) ** 2.2;
-      const x = sx + (ex - sx) * eased;
-      const y = sy + Math.sin(p * Math.PI * 3) * 0.65 + jitter(-0.25, 0.25);
+    down(sx, sy);
+    await sleep(jitter(50, 150)); // 按下后停顿：真人按下去会先「抓住」再动
+    const steps = Math.round(jitter(48, 80));
+    const profile = dragProfile(steps);
+    for (let i = 0; i < steps; i++) {
+      const p = profile[i];
+      const x = sx + (target - sx) * p;
+      const y = sy + Math.sin(p * Math.PI * 3) * 0.8 + jitter(-0.35, 0.35);
       mv(x, y, 1);
-      await sleep(12 + Math.random() * 18 + p * 8);
+      await sleep(10 + Math.random() * 16 + p * 10);
     }
-    mv(ex, sy, 1);
-    await sleep(jitter(160, 240));
-    try {
-      wc.sendInputEvent({ type: "mouseUp", x: Math.round(ex), y: Math.round(sy), button: "left", clickCount: 1, buttons: 0 });
-    } catch {
-      /* 忽略 */
+    // 过冲后回拉：真人拖到头常会冲过一点再退回
+    const back = Math.round(jitter(2, 4));
+    for (let i = 1; i <= back; i++) {
+      mv(target - (target - ex) * (i / back), sy + jitter(-0.4, 0.4), 1);
+      await sleep(jitter(18, 34));
     }
-    // 等这次拖动的结果（成功会触发 __rcVerifyDone / onVerify）
-    for (let i = 0; i < 120; i++) {
+    await sleep(jitter(100, 300)); // 松手前停顿
+    up(ex, sy);
+    log("拖动完成", { attempt: drag, steps, overshoot: Number(overshoot.toFixed(1)) });
+    // 等这次拖动的结果：成功置 __rcVerifyDone；滑块回到起点 = 失败，立刻重试，不等满
+    let reset = false;
+    for (let i = 0; i < 60; i++) {
       const cur = await readState();
-      if (!cur || cur.inside) return;
-      if (cur.slider === false) break; // 滑块消失 = 验证完成或失败重载
-      await sleep(150);
+      if (!cur || cur.inside) {
+        log("验证通过", { attempt: drag });
+        return;
+      }
+      if (cur.slider === false) {
+        log("滑块消失", { attempt: drag });
+        return; // 验证完成或失败重载
+      }
+      if (i >= 10 && cur.slider && cur.sxNow <= cur.trackX + 4) {
+        reset = true;
+        break;
+      }
+      await sleep(120);
     }
+    if (reset) log("拖动未通过", { attempt: drag, reason: "滑块回到起点" });
+    else log("拖动未通过", { attempt: drag, reason: "等待超时" });
   }
+  log("自动拖滑块结束", { result: "未通过", attempts: DRAG_MAX_ATTEMPTS });
 }
 
 /**
  * 跑一次人机校验，拿 captchaVerifyParam。
- * 无论窗口内部发生什么（网络挂起/用户不管/页面崩溃），保证在 SOLVE_WATCHDOG_MS 内 settle。
+ * 无论窗口内部发生什么（网络挂起/用户不管/页面崩溃），保证在看门狗内 settle
+ * （手动 120s / 自动 60s）。
  * @param {{sceneId:string, region?:string, prefix?:string}} cfg 上游 client/configs 下发的 captcha 段
  * @param {{forceShow?:boolean, auto?:boolean, onVerify?:(verifyParam:string)=>Promise<object>}} [opts]
  * @returns {Promise<{ok:true, verifyParam:string, region:string, claimResult?:object} | {ok:false, needCaptcha?:boolean, claimResult?:object, message:string}>}
@@ -322,27 +422,30 @@ function solveCaptcha(cfg, opts) {
       }
     }
     let settled = false;
+    // 具名 handler：done() 只摘自己注册的监听，不误删别处注册的同频道监听
+    let onSubmit = null;
+    let onFail = null;
+    let onVerify = null;
+    let onBizResult = null;
     let claimResult = null;
     let verifyPending = null;
     // 全部定时器统一挂在这里，done() 一处清干净，任何收口路径都不会留悬挂定时器
     let showTimer = null;
     let watchdog = null;
+    const log = captchaLog;
     const done = (result) => {
       if (settled) return;
       settled = true;
       if (showTimer) clearTimeout(showTimer);
       if (watchdog) clearTimeout(watchdog);
       try {
-        ipcMain.removeAllListeners("zcode-captcha-submit");
-        ipcMain.removeAllListeners("zcode-captcha-fail");
-        ipcMain.removeAllListeners("zcode-captcha-biz-result");
+        if (onSubmit) ipcMain.removeListener("zcode-captcha-submit", onSubmit);
+        if (onFail) ipcMain.removeListener("zcode-captcha-fail", onFail);
+        if (onBizResult) ipcMain.removeListener("zcode-captcha-biz-result", onBizResult);
+        if (onVerify) ipcMain.removeHandler("zcode-captcha-verify");
+        onSubmit = onFail = onVerify = onBizResult = null;
       } catch {
-        /* 已清 */
-      }
-      try {
-        ipcMain.removeHandler("zcode-captcha-verify");
-      } catch {
-        /* 已清 */
+        /* 通道可能已随窗口关闭 */
       }
       try {
         if (!win.isDestroyed()) win.destroy();
@@ -353,13 +456,17 @@ function solveCaptcha(cfg, opts) {
     };
     // 总体看门狗：等的是外部网络 + 用户操作，两者都不可控——超时强制失败关窗，
     // 保证调用方（过码按钮 / 签到二段流）的 await 必然 settle
-    watchdog = setTimeout(() => {
-      if (auto) {
-        done({ ok: false, needCaptcha: true, skipped: true, message: "自动人机校验未通过：需要人工完成滑块验证" });
-        return;
-      }
-      done({ ok: false, message: `人机校验超时（${Math.round(SOLVE_WATCHDOG_MS / 1000)}s 未完成），窗口已自动关闭，请重试` });
-    }, SOLVE_WATCHDOG_MS);
+    watchdog = setTimeout(
+      () => {
+        if (auto) {
+          log("自动校验超时", { ms: AUTO_SOLVE_WATCHDOG_MS });
+          done({ ok: false, needCaptcha: true, skipped: true, message: "自动人机校验未通过：需要人工完成滑块验证" });
+          return;
+        }
+        done({ ok: false, message: `人机校验超时（${Math.round(SOLVE_WATCHDOG_MS / 1000)}s 未完成），窗口已自动关闭，请重试` });
+      },
+      auto ? AUTO_SOLVE_WATCHDOG_MS : SOLVE_WATCHDOG_MS
+    );
     // 非强制显示时，先等 1.2s 尝试无感验证；自动模式改走「屏外自动拖滑块」，
     // 手动模式才显示窗口让用户亲自拖
     if (!forceShow) {
@@ -374,7 +481,8 @@ function solveCaptcha(cfg, opts) {
           } catch {
             /* 忽略 */
           }
-          autoDragSlider(win.webContents).catch(() => {});
+          log("自动拖滑块开始", { sceneId: String(cfg.sceneId || "") });
+          autoDragSlider(win.webContents).catch((e) => log("自动拖滑块异常", { message: String((e && e.message) || e) }));
         } else {
           try {
             win.show();
@@ -385,11 +493,12 @@ function solveCaptcha(cfg, opts) {
         }
       }, 1200);
     }
-    ipcMain.once("zcode-captcha-submit", (_e, param) => {
+    onSubmit = (_e, param) => {
       done({ ok: true, verifyParam: String(param || ""), region: String(cfg.region || "") });
-    });
+    };
+    ipcMain.once("zcode-captcha-submit", onSubmit);
     if (verifyMode === "callback") {
-      ipcMain.handle("zcode-captcha-verify", async (_e, param) => {
+      onVerify = async (_e, param) => {
         if (verifyPending) return verifyPending;
         verifyPending = (async () => {
           try {
@@ -403,8 +512,9 @@ function solveCaptcha(cfg, opts) {
           }
         })();
         return verifyPending;
-      });
-      ipcMain.on("zcode-captcha-biz-result", () => {
+      };
+      ipcMain.handle("zcode-captcha-verify", onVerify);
+      onBizResult = () => {
         if (claimResult && claimResult.needCaptcha) {
           // 自动模式不保留重试窗口，领取又要求验证时立即收口，别让定时任务白等看门狗
           if (auto) done({ ok: false, needCaptcha: true, skipped: true, claimResult, message: claimResult.message || "自动人机校验未通过：需要人工完成滑块验证" });
@@ -415,11 +525,13 @@ function solveCaptcha(cfg, opts) {
         } else {
           done({ ok: false, needCaptcha: !!(claimResult && claimResult.needCaptcha), message: (claimResult && claimResult.message) || "每日积分领取未成功", claimResult });
         }
-      });
+      };
+      ipcMain.on("zcode-captcha-biz-result", onBizResult);
     }
-    ipcMain.once("zcode-captcha-fail", (_e, message) => {
+    onFail = (_e, message) => {
       done({ ok: false, message: String(message || "人机校验失败") });
-    });
+    };
+    ipcMain.once("zcode-captcha-fail", onFail);
     win.on("closed", () => done({ ok: false, message: "已取消人机校验" }));
     win.webContents.on("did-fail-load", (_e, code, desc) => done({ ok: false, message: `验证页加载失败：${desc || code}` }));
     // 沙箱页崩溃 / 死循环：立刻失败收口，不等看门狗
