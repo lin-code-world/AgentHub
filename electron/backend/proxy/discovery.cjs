@@ -2410,14 +2410,25 @@ const WB_NO_AUTH_HEADERS = {
 
 function wbHeaders(channel, extra) {
   const c = rules.get("headers.json")[channel] || {};
-  return {
+  const base = {
     "content-type": "application/json",
     "user-agent": c.userAgent || "WorkBuddy",
     "origin": wbPluginBase(channel),
     "referer": `${wbPluginBase(channel)}/`,
     ...WB_NO_AUTH_HEADERS,
-    ...(extra || {}),
   };
+  // 国内版 5.13.2：登录/账号轮询带 X-Product: SaaS 与客户端身份头（X-Client-*）
+  if (channel === "workbuddy") {
+    return {
+      ...base,
+      "x-product": c.deploymentType || "SaaS",
+      "x-client-version": c.clientVersion,
+      "x-client-platform": c.clientPlatform || "windows",
+      "x-client-product": c.clientProduct || "WorkBuddy",
+      ...(extra || {}),
+    };
+  }
+  return { ...base, ...(extra || {}) };
 }
 
 /**

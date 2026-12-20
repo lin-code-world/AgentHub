@@ -133,10 +133,10 @@ async function main() {
   );
   const wh = wb.headers({ uid: "u9" }, { token: "wbtoken" });
   assert(
-    wh.authorization === "Bearer wbtoken" && wh["x-product"] === "WorkBuddy" && wh["x-agent-purpose"] === "conversation" && wh["x-codebuddy-request"] === "1" && !("x-refresh-token" in wh),
-    "WB 头矩阵（桌面端指纹，无 X-Refresh-Token 红线）"
+    wh.authorization === "Bearer wbtoken" && wh["x-product"] === "SaaS" && wh["x-agent-purpose"] === "conversation" && wh["x-agent-intent"] === "craft" && wh["x-codebuddy-request"] === "1" && !("x-refresh-token" in wh),
+    "WB 头矩阵（5.13.2 桌面端指纹，无 X-Refresh-Token 红线）"
   );
-  assert(wh["user-agent"].includes("WorkBuddy"), "UA 伪装");
+  assert(wh["user-agent"].includes("WorkBuddy/5.13.2") && wh["x-ide-version"] === "5.13.2" && wh["x-client-version"] === "5.13.2" && wh["x-client-product"] === "WorkBuddy", "WB 版本与 X-Client-* 身份头对齐 5.13.2");
   assert(typeof wbody.prompt_cache_key === "string" && wbody.prompt_cache_key.startsWith("agenthub-"), "prompt_cache_key 注入");
   // deepseek thinking（开思考必须显式 enabled + 默认档，否则无思维链）
   const wDeep = wb.rewriteBody("deepseek-v3.2", { model: "deepseek-v3.2", messages: [{ role: "user", content: "hi" }] });
@@ -247,7 +247,7 @@ async function main() {
   const selfMapCfg = { modelReverseAliases: { "AgentHub-1.0": { catpaw: "AgentHub-1.0", lobster: "glm-5.3" } } };
   assert(adapters.resolveModelTarget("AgentHub-1.0", "catpaw", selfMapCfg) === null, "历史自映射不得被当成 CatPaw 可转发目标");
   assert(!adapters.modelOwners("AgentHub-1.0", selfMapCfg).includes("catpaw"), "自映射渠道不得进入反向映射归属");
-  assert(adapters.modelOwners("hy3").length === 1 && adapters.modelOwners("hy3")[0] === "workbuddy", "hy3 归属 CN workbuddy（独有）");
+  assert(adapters.modelOwners("hy4flash-free").length === 1 && adapters.modelOwners("hy4flash-free")[0] === "workbuddy", "hy4flash-free 归属 CN workbuddy（独有）");
   assert(adapters.modelOwners("deepseek-v4.1-flash").includes("workbuddy_ai") && adapters.modelOwners("deepseek-v4.1-flash").includes("trae"), "deepseek-v4.1-flash 归属 trae + 国际版 workbuddy_ai");
   assert(adapters.modelOwners("DeepSeek-V4-Pro-Official").includes("trae"), "Trae solo_agent 目录模型归属 trae");
   assert(adapters.modelOwners("deepseek-v4-flash")[0] === "lobster", "严格匹配：小写写法归 lobster");
@@ -648,21 +648,21 @@ async function main() {
   // 10.4 WB：402 → 自动换号 + 头红线（绝不带 X-Refresh-Token）
   const badWb = store.addAccount({ channel: "workbuddy", uid: "wbbad", name: "WB坏号", token: "wb-bad", source: "paste", expiresAt: Date.now() + 3600000 });
   const goodWb = store.addAccount({ channel: "workbuddy", uid: "wbgood", name: "WB好号", token: "wb-good", source: "paste", expiresAt: Date.now() + 7200000 });
-  rr = await call({ model: "hy3", stream: true, messages: [{ role: "user", content: "hi" }] });
+  rr = await call({ model: "hy4flash-free", stream: true, messages: [{ role: "user", content: "hi" }] });
   const wbText = await rr.text();
   assert(rr.status === 200 && wbText.includes('"content":"WB"') && wbText.includes("data: [DONE]"), "WB 换号后流式输出: " + wbText.slice(0, 100));
   assert(store.getAccount(badWb).status === "exhausted", "402 → WB 坏号标耗尽");
   assert(!("x-refresh-token" in seenHeaders.wb), "WB chat 请求绝不携带 X-Refresh-Token");
-  assert(String(seenHeaders.wb["user-agent"]).includes("WorkBuddy"), "WB UA 伪装");
-  // 官方桌面端指纹：Origin/Referer 按域名常量（CN=codebuddy.cn），不随请求 URL 变
-  assert(seenHeaders.wb.origin === "https://www.codebuddy.cn" && seenHeaders.wb.referer === "https://www.codebuddy.cn/", "WB Origin/Referer 官方域名指纹");
-  // X-Domain 与 X-No-Department-Info 互斥（无 domain 时显式占位，不并存）
-  assert(seenHeaders.wb["x-no-department-info"] === "1" && !seenHeaders.wb["x-domain"], "无 domain → X-No-Department-Info 占位");
+  assert(String(seenHeaders.wb["user-agent"]).includes("WorkBuddy/5.13.2") && String(seenHeaders.wb["user-agent"]).includes("CLI/2.185.0"), "WB 三段式 UA 对齐 5.13.2 / CLI 2.185.0");
+  // 官方桌面端 5.13.2 指纹：X-Product=SaaS、X-Agent-Intent/X-Private-Data/X-Client-*；不再发 Origin/Referer/machine-id
+  assert(seenHeaders.wb["x-product"] === "SaaS" && seenHeaders.wb["x-agent-intent"] === "craft" && seenHeaders.wb["x-private-data"] === "true", "WB chat 头对齐 5.13.2（X-Product=SaaS / X-Agent-Intent / X-Private-Data）");
+  assert(seenHeaders.wb["x-client-version"] === "5.13.2" && seenHeaders.wb["x-client-platform"] === "windows" && seenHeaders.wb["x-client-product"] === "WorkBuddy", "WB X-Client-* 客户端身份头");
+  assert(!seenHeaders.wb["x-machine-id"] && !seenHeaders.wb["x-no-department-info"] && !seenHeaders.wb.origin, "新版不发 X-Machine-Id / X-No-Department-Info / Origin");
   store.updateAccount(goodWb, { meta: { domain: "example.corp", enterpriseId: "ent-1" } });
-  rr = await call({ model: "hy3", stream: true, messages: [{ role: "user", content: "hi" }] });
+  rr = await call({ model: "hy4flash-free", stream: true, messages: [{ role: "user", content: "hi" }] });
   await rr.text();
   assert(seenHeaders.wb["x-domain"] === "example.corp" && !seenHeaders.wb["x-no-department-info"], "有 domain → X-Domain 真值");
-  assert(seenHeaders.wb["x-enterprise-id"] === "ent-1", "X-Enterprise-Id 来自 meta");
+  assert(seenHeaders.wb["x-enterprise-id"] === "ent-1" && seenHeaders.wb["x-tenant-id"] === "ent-1", "X-Enterprise-Id/X-Tenant-Id 来自 meta");
 
   // 10.4a 流中途异常：已输出的内容绝不换号重发，就地错误收尾（修复：内容重复拼接）
   const brokenTrae = store.addAccount({ channel: "trae", uid: "broken", name: "断流号", token: "broken-token", source: "paste", expiresAt: Date.now() + 7200000 });

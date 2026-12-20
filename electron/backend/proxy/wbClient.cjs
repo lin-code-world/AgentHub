@@ -31,10 +31,12 @@ const os = require("node:os");
 const path = require("node:path");
 const { execSync, spawn } = require("node:child_process");
 
-/** 渠道 → 客户端显示名 + 进程/可执行文件名（双区共用一个 auth 目录，只能靠这两样区分） */
+/** 渠道 → 客户端显示名 + 进程/可执行文件名（双区共用一个 auth 目录，只能靠这两样区分）。
+ *  5.13.2 起客户端改为多版本目录布局：根目录 WorkBuddy.exe 是启动器，实际 Electron 进程是
+ *  versions/<版本>/WorkBuddy-app.exe —— 进程检测/关闭两个名字都要认。 */
 const WB_CLIENTS = {
-  workbuddy: { label: "WorkBuddy CN", exe: "WorkBuddy.exe" },
-  workbuddy_ai: { label: "WorkBuddy AI", exe: "WorkBuddyAI.exe" },
+  workbuddy: { label: "WorkBuddy CN", exe: "WorkBuddy.exe", procs: ["WorkBuddy.exe", "WorkBuddy-app.exe"] },
+  workbuddy_ai: { label: "WorkBuddy AI", exe: "WorkBuddyAI.exe", procs: ["WorkBuddyAI.exe", "WorkBuddyAI-app.exe"] },
 };
 
 function clientOf(channel) {
@@ -64,7 +66,7 @@ function procRunning(name) {
 
 /** 指定渠道的客户端是否在运行（只看自己那一份进程，双区互不牵连） */
 function isWorkbuddyRunning(channel) {
-  const main = procRunning(clientOf(channel).exe);
+  const main = clientOf(channel).procs.some((name) => procRunning(name));
   return { running: main, main };
 }
 
@@ -77,26 +79,33 @@ function isWorkbuddyRunning(channel) {
  */
 function killWorkbuddy(channel, timeoutMs = 8000) {
   if (process.platform !== "win32") return true;
-  const name = clientOf(channel).exe;
+  const names = clientOf(channel).procs;
+  const anyRunning = () => names.some((name) => procRunning(name));
   const total = Math.max(1000, timeoutMs);
   const quiet = { encoding: "utf8", windowsHide: true, timeout: 8000, stdio: ["ignore", "ignore", "ignore"] };
-  if (procRunning(name)) {
+  if (anyRunning()) {
     // ① 优雅退出：向窗口发关闭请求，让编辑器保存/询问未保存内容
-    try { execSync(`taskkill /IM "${name}" /T`, quiet); } catch { /* 可能已退出 */ }
+    for (const name of names) {
+      if (!procRunning(name)) continue;
+      try { execSync(`taskkill /IM "${name}" /T`, quiet); } catch { /* 可能已退出 */ }
+    }
     const softDeadline = Date.now() + Math.min(3000, total);
     while (Date.now() < softDeadline) {
-      if (!procRunning(name)) return true;
+      if (!anyRunning()) return true;
       syncSleep(200);
     }
     // ② 强杀（连带 Chromium 多进程树）
-    try { execSync(`taskkill /F /IM "${name}" /T`, quiet); } catch { /* 可能已退出 */ }
+    for (const name of names) {
+      if (!procRunning(name)) continue;
+      try { execSync(`taskkill /F /IM "${name}" /T`, quiet); } catch { /* 可能已退出 */ }
+    }
   }
   const deadline = Date.now() + total;
   while (Date.now() < deadline) {
-    if (!procRunning(name)) return true;
+    if (!anyRunning()) return true;
     syncSleep(200);
   }
-  return !procRunning(name);
+  return !anyRunning();
 }
 
 /** 注册表 Uninstall 项的 DisplayIcon 全量取值（可能为空行 / 带 ",0" 图标索引 / 带引号）。
@@ -146,17 +155,25 @@ function exeCandidates(channel) {
 function findWorkbuddyExe(channel) {
   if (process.platform !== "win32") return "";
   const exe = clientOf(channel).exe;
-  // ① 运行中进程反查（一次调用拿全部同名进程路径，取第一个存在的）
-  try {
-    const out = execSync(
-      `powershell -NoProfile -Command "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Process -Name '${exe.replace(/\.exe$/i, "")}' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path"`,
-      { encoding: "utf8", windowsHide: true, timeout: 8000 }
-    );
-    for (const line of String(out).split(/\r?\n/)) {
-      const p = line.trim();
-      if (p && fs.existsSync(p)) return p;
-    }
-  } catch { /* 反查失败继续下一条线索 */ }
+  // ① 运行中进程反查（同时认根目录启动器与 versions/<版本>/<exe>-app.exe 实际进程）
+  for (const name of clientOf(channel).procs) {
+    try {
+      const out = execSync(
+        `powershell -NoProfile -Command "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Process -Name '${name.replace(/\.exe$/i, "")}' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Path"`,
+        { encoding: "utf8", windowsHide: true, timeout: 8000 }
+      );
+      for (const line of String(out).split(/\r?\n/)) {
+        const p = line.trim();
+        if (!p || !fs.existsSync(p)) continue;
+        // 实际进程是 versions/<版本>/<exe>-app.exe 时优先用安装根目录的启动器
+        if (/-app\.exe$/i.test(path.basename(p))) {
+          const launcher = path.resolve(path.dirname(p), "..", "..", exe);
+          if (fs.existsSync(launcher)) return launcher;
+        }
+        return p;
+      }
+    } catch { /* 该名字反查失败，继续下一个线索 */ }
+  }
   // ② 注册表 DisplayIcon：按可执行文件名归属渠道（双区名称重叠，用名字匹配会串区）
   for (const icon of registryDisplayIcons()) {
     if (path.basename(icon).toLowerCase() === exe.toLowerCase() && fs.existsSync(icon)) return icon;

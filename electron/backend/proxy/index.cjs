@@ -25,6 +25,7 @@ const modelAutoDisable = require("./modelAutoDisable.cjs");
 const provider = require("./provider.cjs");
 const discovery = require("./discovery.cjs");
 const credits = require("./credits.cjs");
+const wbPresence = require("./wbPresence.cjs");
 const server = require("./server.cjs");
 const events = require("./events.cjs");
 const util = require("./util.cjs");
@@ -798,6 +799,7 @@ async function boot() {
   }
   credits.startScheduler(() => settings().creditsRefreshMin);
   startCheckinAuto();
+  wbPresence.start();
   // ZCode 模型能力数据联网自动更新：软件自带一份兜底（assets），联网时按 revision 更新到官方最新，
   // 失败一律静默保留现有数据。只写落盘副本，不碰调度、不产生 UI 事件
   zcodeBuiltin.startUpdater({ getConfig: () => rules.get("headers.json").zcode });
@@ -818,6 +820,7 @@ async function boot() {
 function stopTimers() {
   credits.stopScheduler();
   stopCheckinAuto();
+  wbPresence.stop();
   discovery.cancelOAuth();
   zcodeBuiltin.stopUpdater();
 }
@@ -840,12 +843,14 @@ function setRuntime(on) {
     if (!booted) return boot();
     credits.startScheduler(() => settings().creditsRefreshMin);
     startCheckinAuto();
+    wbPresence.start();
     zcodeBuiltin.startUpdater({ getConfig: () => rules.get("headers.json").zcode });
     events.emit({ type: "status" });
     return Promise.resolve();
   }
   credits.stopScheduler();
   stopCheckinAuto();
+  wbPresence.stop();
   discovery.cancelOAuth();
   zcodeBuiltin.stopUpdater();
   server.stop();

@@ -180,7 +180,7 @@ const CHANNELS = [
   { id: "cline_free", display: "Cline Free", domain: "api.cline.bot", costTier: "free" },
   { id: "cline_pass", display: "Cline Pass", domain: "api.cline.bot" },
   { id: "trae", display: "Trae SOLO CN", domain: "api.trae.cn" },
-  { id: "workbuddy", display: "WorkBuddy CN", domain: "copilot.tencent.com" },
+  { id: "workbuddy", display: "WorkBuddy CN", domain: "www.workbuddy.cn" },
   { id: "workbuddy_ai", display: "WorkBuddy AI", domain: "www.workbuddy.ai" },
   { id: "raccoon", display: "商汤小浣熊", domain: "xiaohuanxiong.com" },
   // LobsterAI（网易有道龙虾）：原生 OpenAI 兼容 + 每日签到 100 积分 + 19 个模型。

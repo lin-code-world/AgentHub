@@ -1040,26 +1040,37 @@ function parseWbResource(data, isEnterprise) {
   let size = 0;
   let earliestEnd = 0;
   const packages = [];
+  const seen = new Set();
   const num = (a, re) => Number(util.dig(a, re)) || 0;
   for (const a of accounts) {
-    // 单包口径（上游 packageRemainUsed）：Cycle 期套餐优先，缺 Cycle 退回 Capacity 三字段
-    let r, u, s;
+    // 单包口径对齐客户端 resolvePackageCapacity：先看固定容量（CapacitySizePrecise），
+    // 缺失再退 Cycle 期容量；剩余钳在 [0, 总量]，已用取 max(总量-剩余, 上游已用值)
+    const capSize = num(a, /^CapacitySize(Precise)?$/i);
     const cycSize = num(a, /^CycleCapacitySize(Precise)?$/i);
-    if (cycSize > 0) {
+    let r, u, s;
+    if (capSize > 0) {
+      r = num(a, /^CapacityRemain(Precise)?$/i);
+      s = capSize;
+      r = Math.max(0, Math.min(r, s));
+      u = Math.max(s - r, num(a, /^CapacityUsed(Precise)?$/i));
+    } else {
       r = num(a, /^CycleCapacityRemain(Precise)?$/i);
       s = cycSize;
       r = Math.max(0, Math.min(r, s));
       u = Math.max(s - r, num(a, /^CycleCapacityUsed(Precise)?$/i));
-    } else {
-      r = num(a, /^CapacityRemain(Precise)?$/i);
-      u = num(a, /^CapacityUsed(Precise)?$/i);
-      s = num(a, /^CapacitySize(Precise)?$/i);
-      if (!u && s > r) u = s - r;
+    }
+    // 到期口径对齐客户端 toExpiredCreditPackage：DeductionEndTime → ExpiredTime → CycleEndTime → …
+    const end = util.toMs(util.dig(a, /^DeductionEndTime$|^ExpiredTime$|^CycleEndTime$|^CycleResetTime$|^PackageEndTime$/i));
+    // 按 ResourceId（缺省退 PackageCode+到期）去重：新版 paid/free 两路合并可能含同一资源
+    const rid = String(util.dig(a, /^ResourceId$/i) || "");
+    const dedupKey = rid || `${util.dig(a, /^PackageCode$|^SubProductCode$|^ProductCode$/i) || ""}|${end}`;
+    if (rid || end) {
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
     }
     remain += r;
     used += u;
     size += s;
-    const end = util.toMs(util.dig(a, /^PackageEndTime$|^CycleEndTime$|^CycleResetTime$/i));
     // 只取未来的到期时间：响应里混着已过期的历史包（Status=3），取其到期会把账号误判成「余额已到期」
     if (end && end > Date.now() && (!earliestEnd || end < earliestEnd)) earliestEnd = end;
     // 逐包明细：上面三个数（r/u/s）与到期本来就是**按包**算出来的，此前只在 return 里被折成
@@ -1089,21 +1100,29 @@ function parseWbResource(data, isEnterprise) {
  *  循环内换号沿用同值；B3 规范只认 16/32 hex TraceId，入站透传值非法时回落消息级 ID */
 function wbConversationHeaders(body, meta) {
   const hex32 = () => crypto.randomBytes(16).toString("hex");
+  const hex16 = () => crypto.randomBytes(8).toString("hex");
   const fromMeta = meta && typeof meta.conversationRequestId === "string" && /^[0-9a-fA-F]{16}([0-9a-fA-F]{16})?$/.test(meta.conversationRequestId)
     ? meta.conversationRequestId
     : "";
   const convReqId = fromMeta || hex32();
-  const messageId = hex32();
+  // 对齐 5.13.2 applyGatewayHeaders：消息/请求 ID 用标准 UUID，trace 头独立随机（不再复用对话 ID）
+  const traceId = hex32();
+  const spanId = hex16();
+  const parentSpanId = hex16();
   const h = {
     "x-conversation-request-id": convReqId, // 对话轮聚合主键，必发
-    "x-conversation-message-id": messageId,
-    "x-request-id": messageId,
-    "x-root-request-id": convReqId,
-    "x-trace-id": convReqId,
-    "x-b3-traceid": convReqId,
-    "x-b3-spanid": messageId.slice(0, 16),
+    "x-conversation-message-id": crypto.randomUUID(),
+    "x-request-id": crypto.randomUUID(),
+    "x-b3-traceid": traceId,
+    "x-b3-parentspanid": parentSpanId,
+    "x-b3-spanid": spanId,
     "x-b3-sampled": "1",
+    "traceparent": `00-${traceId}-${spanId}-01`,
+    "b3": `${traceId}-${spanId}-1-${parentSpanId}`,
+    "x-trace-id": traceId,
   };
+  // acp-connection-id 只透传客户端入站值（meta），没有就不伪造
+  if (meta && typeof meta.acpConnectionId === "string" && meta.acpConnectionId) h["acp-connection-id"] = meta.acpConnectionId;
   // X-Conversation-ID 透传客户端原值优先，没给就不伪造
   const convId = body && (body.conversation_id || body.conversationId);
   if (typeof convId === "string" && convId) h["x-conversation-id"] = convId;
@@ -1135,6 +1154,67 @@ function readDeviceTokenFile() {
   }
   deviceTokenCache.at = Date.now();
   return deviceTokenCache.value;
+}
+
+/** WorkBuddy 第一方请求通用身份头（5.13.2 client-identity.js）：发往官方域的每个请求
+ *  自动附 X-Client-Version / X-Client-Platform / X-Client-Product */
+function wbClientIdentityHeaders(c) {
+  return {
+    "x-client-version": c.clientVersion,
+    "x-client-platform": c.clientPlatform || "windows",
+    "x-client-product": c.clientProduct || "WorkBuddy",
+  };
+}
+
+/** WorkBuddy 设备令牌（账号 > 规则 > 文件兜底），空则不注入 */
+function wbDeviceToken(account, c) {
+  return (account && account.deviceToken) || (c && c.deviceToken) || readDeviceTokenFile() || "";
+}
+
+/** 32 位无连字符 hex 请求 ID（客户端 injectRequestIdHeader 口径） */
+function wbRequestId() {
+  return crypto.randomUUID().replace(/-/g, "");
+}
+
+// 新版个人余额三端点（5.13.2）的包代码清单：与官方客户端 getPersonalUsage 的 paid/free 分页参数一致
+const WB_PAID_PACKAGE_CODES = [
+  "TCACA_code_002_AkiJS3ZHF5", "TCACA_code_005_maRGyrHhw1", "TCACA_code_003_FAnt7lcmRT",
+  "TCACA_code_023_4xbGhMrE6q", "TCACA_code_026_BaESVICNoi", "TCACA_code_027_0FCGVA6vSa",
+  "TCACA_code_043_6oIkxT7Z0S", "TCACA_code_009_0XmEQc2xOf", "TCACA_code_038_OhvqZtiPKr",
+  "TCACA_code_036_lupO5WgNdG",
+];
+const WB_FREE_PACKAGE_CODES = [
+  "TCACA_code_001_PqouKr6QWV", "TCACA_code_008_cfWoLwvjU4", "TCACA_code_035_ArVxJcGDsm",
+  "TCACA_code_006_DbXS0lrypC", "TCACA_code_039_KRcQj7wUat", "TCACA_code_040_mi9rCYg46x",
+  "TCACA_code_007_nzdH5h4Nl0", "TCACA_code_028_NtpWi0jzXs", "TCACA_code_037_WxOD3MpI2o",
+  "TCACA_code_029_6wCGEWquYy", "TCACA_code_030_BjSt89qTvr",
+];
+
+/** get-user-resource-summary → { credits, expiresAt, packages }（新版个人余额聚合口径，
+ *  字段为 CycleTotalCapacity/CycleRemainCapacity；仅在 paid/free 包明细两路都失败时兜底） */
+function parseWbSummary(data) {
+  const d = (data && (data.data || data)) || null;
+  // 空包列表不作为兜底结果：上游返回空包不等于余额为 0，交给上层回退/报错，避免把好号误写成 0
+  if (!d || !Array.isArray(d.Packages) || !d.Packages.length) return null;
+  let remain = 0;
+  let used = 0;
+  const packages = [];
+  for (const p of d.Packages) {
+    const s = Number(p.CycleTotalCapacity) || 0;
+    const r = Math.max(Number(p.CycleRemainCapacity) || 0, 0);
+    const u = Number(p.CycleUsedCapacity) || Math.max(s - r, 0);
+    remain += r;
+    used += u;
+    packages.push({
+      code: String(p.PackageCode || `pack${packages.length}`).slice(0, 128),
+      name: String(p.PackageName || "资源包").slice(0, 128),
+      total: Math.max(s, 0),
+      used: Math.max(u, 0),
+      remaining: r,
+      expiresAt: 0,
+    });
+  }
+  return { credits: remain, expiresAt: 0, packages };
 }
 
 /** v3/config 里「本账号能用哪些模型」的名单（data.agents 中 name=cli 的 models 数组），
@@ -1240,12 +1320,34 @@ function makeWorkBuddy(channelId) {
           if (!merged.has(key) || authoritative) merged.set(key, m);
         }
       };
+      // 国内版 5.13.2：目录请求只带通用身份头（三段式 UA + X-Product + X-Client-* + 设备令牌），
+      // 不再带 chat 专属头与 x-codebuddy-request；国际版保持旧头组不动
+      const catalogHeaders = (ua) => {
+        const h = {
+          accept: "application/json",
+          "user-agent": ua,
+          authorization: `Bearer ${secrets.token}`,
+          "x-product": c.deploymentType || "SaaS",
+          ...wbClientIdentityHeaders(c),
+        };
+        if (account && account.uid) h["x-user-id"] = account.uid;
+        if (account && account.enterpriseId) {
+          h["x-enterprise-id"] = account.enterpriseId;
+          h["x-tenant-id"] = account.enterpriseId;
+        }
+        if (account && account.domain) h["x-domain"] = account.domain;
+        const devToken = wbDeviceToken(account, c);
+        if (devToken) h["x-device-token"] = devToken;
+        return h;
+      };
       const [alt, v3] = await Promise.all([
-        httpJson(c.modelsUrl, { method: "GET", headers: baseHeaders })
+        httpJson(c.modelsUrl, { method: "GET", headers: channelId === "workbuddy" ? catalogHeaders(c.userAgent) : baseHeaders })
           .catch(() => ({ ok: false, status: 0 })),
         httpJson(c.modelsV3Url, {
           method: "GET",
-          headers: { ...baseHeaders, "user-agent": c.catalogUA || baseHeaders["user-agent"], "x-codebuddy-request": "1" },
+          headers: channelId === "workbuddy"
+            ? catalogHeaders(c.catalogUA || c.userAgent)
+            : { ...baseHeaders, "user-agent": c.catalogUA || baseHeaders["user-agent"], "x-codebuddy-request": "1" },
         }).catch(() => ({ ok: false, status: 0 })),
       ]);
       if (alt.ok && alt.data) ingest(alt.data, false); // 备路先入
@@ -1259,85 +1361,121 @@ function makeWorkBuddy(channelId) {
       return { ok: true, models };
     },
 
-    /** chat 出站头组：逐字段对齐官方 WorkBuddy 桌面端（逆向实证）。
-     *  渠道白名单校验（400 code 11128 "unapproved channel"）按这套指纹认客户端：
-     *  ① 三段式 UA（WorkBuddy/ver 平台/ver CLI/ver，AI 版平台段必须 WorkBuddy AI 否则 11140）；
-     *  ② X-CodeBuddy-Request: 1 风控闸门头全请求必带；
-     *  ③ 用量归属头组 X-Agent-Purpose/X-IDE-Name/Type/Version/X-Product（官方 banner 白名单同形，
-     *     旧版 x-product=SaaS 就是"网关特征"，11128 的直接诱因）；
-     *  ④ X-Machine-ID/X-Session-ID 按 uid 稳定派生（每账号一台固定虚拟设备）；
-     *  ⑤ Origin/Referer 按域名（CN=codebuddy.cn，AI=workbuddy.ai）；
-     *  ⑥ 缺省字段 X-No-* 占位（X-Domain 有值才发、无值改发 X-No-Department-Info，二者不并存）。
+    /** chat 出站头组：国内版逐字段对齐官方 WorkBuddy 5.13.2 桌面端（server.js
+     *  buildVlmGatewayHeaders + applyGatewayHeaders + applyTraceHeaders + client-identity）：
+     *  ① 三段式 UA（WorkBuddy/ver WorkBuddy/ver CLI/ver）与 X-IDE-Version = 客户端版本；
+     *  ② X-Agent-Intent: craft / X-Agent-Purpose: conversation / X-Private-Data: true；
+     *  ③ X-Product = 部署形态（deploymentType = SaaS，不再发 WorkBuddy）；
+     *  ④ X-Client-Version/Platform/Product 客户端身份头（每个第一方请求自动附带）；
+     *  ⑤ 不再发 X-Machine-ID/X-Session-ID/Origin/Referer/X-No-* 占位（新版客户端不发）。
+     *  国际版（workbuddy_ai）本机未装客户端、未实证，保持原头组不动。
      *  红线：chat 请求绝不携带 X-Refresh-Token（仅允许出现在刷新端点） */
     headers(account, secrets) {
       const c = this.cfg();
-      const origin = c.origin || (channelId === "workbuddy_ai" ? "https://www.workbuddy.ai" : "https://www.codebuddy.cn");
       const ideName = c.ideName || "WorkBuddy";
-      const h = {
-        "content-type": "application/json",
-        "accept": "application/json, text/event-stream",
-        "accept-language": channelId === "workbuddy_ai" ? "en-US" : "zh-CN",
-        "user-agent": c.userAgent,
-        "origin": origin,
-        "referer": origin + "/",
-        "x-requested-with": "XMLHttpRequest",
-        "x-codebuddy-request": "1",
-        "authorization": `Bearer ${secrets.token}`,
-        // 用量归属头组：伪造官方桌面端，缺了就是上游用量统计里的「网关特征」
-        "x-agent-purpose": "conversation",
-        "x-ide-name": ideName,
-        "x-ide-type": ideName,
-        "x-ide-version": c.clientVersion || "5.9.3",
-        "x-product": ideName,
-      };
-      // 设备风控头（auth 每号 > config 全局 > 文件兜底），空则不注入
-      const devToken = (account && account.deviceToken) || c.deviceToken || readDeviceTokenFile();
-      if (account && account.uid) {
-        h["x-user-id"] = account.uid;
-        // 每账号一台固定虚拟设备：跨重启稳定、账号间互异（防设备指纹缺失/漂移关联风控）
-        const stable = (purpose) => crypto.createHash("sha256").update(`agenthub:${purpose}:${account.uid}`).digest("hex").slice(0, 36);
-        h["x-machine-id"] = stable("machine");
-        h["x-session-id"] = stable("session");
-      } else {
-        h["x-no-user-id"] = "1";
-      }
-      if (devToken) h["x-device-token"] = devToken;
-      if (channelId === "workbuddy_ai") {
+      if (channelId !== "workbuddy") {
+        const origin = c.origin || "https://www.workbuddy.ai";
+        const h = {
+          "content-type": "application/json",
+          "accept": "application/json, text/event-stream",
+          "accept-language": "en-US",
+          "user-agent": c.userAgent,
+          "origin": origin,
+          "referer": origin + "/",
+          "x-requested-with": "XMLHttpRequest",
+          "x-codebuddy-request": "1",
+          "authorization": `Bearer ${secrets.token}`,
+          "x-agent-purpose": "conversation",
+          "x-ide-name": ideName,
+          "x-ide-type": ideName,
+          "x-ide-version": c.clientVersion || "5.8.4",
+          "x-product": ideName,
+        };
+        const devToken = (account && account.deviceToken) || c.deviceToken || readDeviceTokenFile();
+        if (account && account.uid) {
+          h["x-user-id"] = account.uid;
+          const stable = (purpose) => crypto.createHash("sha256").update(`agenthub:${purpose}:${account.uid}`).digest("hex").slice(0, 36);
+          h["x-machine-id"] = stable("machine");
+          h["x-session-id"] = stable("session");
+        } else {
+          h["x-no-user-id"] = "1";
+        }
+        if (devToken) h["x-device-token"] = devToken;
         // 国际版个人号无企业 ID：显式声明 + 国际版域（对齐官方国际客户端形态）
         h["x-no-enterprise-id"] = "1";
         h["x-domain"] = "www.workbuddy.ai";
-      } else {
-        const ent = account.enterpriseId || "";
-        if (ent) h["x-enterprise-id"] = ent;
-        else h["x-no-enterprise-id"] = "1";
-        const domain = account.domain || "";
-        if (domain) h["x-domain"] = domain;
-        else h["x-no-department-info"] = "1";
+        return h;
       }
-      return h;
-    },
-
-    /** billing 域请求头（余额/签到/上报）：官方白名单头组 = 单段 UA WorkBuddy/<ver> + X-CodeBuddy-Request。
-     *  UA 不能用三段式（官方计费/banner 接口显式覆写为单段形态，多带 CLI 段反而不像） */
-    billingHeaders(account, secrets) {
-      const c = this.cfg();
       const h = {
         "content-type": "application/json",
         "accept": "application/json",
-        "accept-language": channelId === "workbuddy_ai" ? "en-US" : "zh-CN",
-        "user-agent": c.billingUA || `WorkBuddy/${c.clientVersion || "5.9.3"}`,
+        "user-agent": c.userAgent,
+        "x-requested-with": "XMLHttpRequest",
         "x-codebuddy-request": "1",
         "authorization": `Bearer ${secrets.token}`,
+        "x-agent-intent": "craft",
+        "x-agent-purpose": "conversation",
+        "x-ide-name": ideName,
+        "x-ide-type": ideName,
+        "x-ide-version": c.clientVersion || "5.13.2",
+        "x-private-data": "true",
+        "x-product": c.deploymentType || "SaaS",
+        ...wbClientIdentityHeaders(c),
       };
-      if (account.uid) h["x-user-id"] = account.uid;
-      const ent = account.enterpriseId || "";
+      if (account && account.uid) h["x-user-id"] = account.uid;
+      if (account && account.enterpriseId) {
+        h["x-enterprise-id"] = account.enterpriseId;
+        h["x-tenant-id"] = account.enterpriseId;
+      }
+      if (account && account.domain) h["x-domain"] = account.domain;
+      const devToken = wbDeviceToken(account, c);
+      if (devToken) h["x-device-token"] = devToken;
+      return h;
+    },
+
+    /** billing 域请求头（余额/签到/上报）：国内版 5.13.2 的 buildHeaders + buildCheckinHeaders：
+     *  Accept/Authorization/Content-Type/X-User-Id/[X-Enterprise-Id,X-Tenant-Id]/[X-Domain]，
+     *  加 X-Client-* 与 X-Device-Token；签到 UA 用完整 Electron UA（5.12.0 起），不再带
+     *  x-codebuddy-request / accept-language。国际版保持旧头组不动。 */
+    billingHeaders(account, secrets) {
+      const c = this.cfg();
+      if (channelId !== "workbuddy") {
+        const h = {
+          "content-type": "application/json",
+          "accept": "application/json",
+          "accept-language": "en-US",
+          "user-agent": c.billingUA || `WorkBuddy/${c.clientVersion || "5.8.4"}`,
+          "x-codebuddy-request": "1",
+          "authorization": `Bearer ${secrets.token}`,
+        };
+        if (account.uid) h["x-user-id"] = account.uid;
+        const ent = account.enterpriseId || "";
+        if (ent) {
+          h["x-enterprise-id"] = ent;
+          h["x-tenant-id"] = ent;
+        }
+        const domain = account.domain || "";
+        if (domain) h["x-domain"] = domain;
+        const devToken = (account && account.deviceToken) || c.deviceToken || readDeviceTokenFile();
+        if (devToken) h["x-device-token"] = devToken;
+        return h;
+      }
+      const h = {
+        "content-type": "application/json",
+        "accept": "application/json",
+        "user-agent": c.electronUA || c.billingUA || `WorkBuddy/${c.clientVersion || "5.13.2"}`,
+        "authorization": `Bearer ${secrets.token}`,
+        ...wbClientIdentityHeaders(c),
+      };
+      if (account && account.uid) h["x-user-id"] = account.uid;
+      const ent = (account && account.enterpriseId) || "";
       if (ent) {
         h["x-enterprise-id"] = ent;
         h["x-tenant-id"] = ent;
       }
-      const domain = account.domain || "";
+      const domain = (account && account.domain) || "";
       if (domain) h["x-domain"] = domain;
-      const devToken = (account && account.deviceToken) || c.deviceToken || readDeviceTokenFile();
+      const devToken = wbDeviceToken(account, c);
       if (devToken) h["x-device-token"] = devToken;
       return h;
     },
@@ -1626,9 +1764,10 @@ function makeWorkBuddy(channelId) {
 
     /**
      * 额度查询：billing/meter 计费域。
-     * 个人账号走 get-user-resource（p_tcaca，全部套餐包求和），企业成员的个人资源恒为空、
-     * 必须走 get-enterprise-user-usage（空体 + X-Enterprise-Id 头，返回 limit_num/used_num）。
-     * 计费域与对话域不同（CN 计费在 www.codebuddy.cn），主域失败时回退插件域
+     * 国内版 5.13.2 个人账号走新版三端点（summary + paid-packages + free-packages 分页，与
+     * 官方客户端 getPersonalUsage 同口径）；三路全失败回退旧单端点 get-user-resource。
+     * 企业成员走 get-enterprise-user-usage（空体 + X-Enterprise-Id 头，返回 limit_num/used_num）。
+     * 国际版保持旧单端点逻辑不动。
      */
     async queryCredits(account, secrets) {
       const c = this.cfg();
@@ -1638,12 +1777,97 @@ function makeWorkBuddy(channelId) {
         if (s && !bases.includes(s)) bases.push(s);
       }
       const ent = account.enterpriseId || "";
-      const path = ent ? "/billing/meter/get-enterprise-user-usage" : "/billing/meter/get-user-resource";
-      // 请求体对齐实测结论：分页 + p_tcaca + 有效期区间；
-      // 企业版官方客户端发空体 {}
       const now = new Date();
       const p2 = (n) => String(n).padStart(2, "0");
       const fmtTime = (d) => `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`;
+      const post = (base, p, body) =>
+        httpJson(`${base}${p}`, { method: "POST", headers: this.billingHeaders(account, secrets), body: body || "{}" })
+          .catch((e) => ({ ok: false, status: 0, data: null, message: String((e && e.message) || e) }));
+      if (channelId === "workbuddy") {
+        if (ent) {
+          let lastErr = "";
+          for (const base of bases) {
+            for (const p of ["/v2/billing/meter/get-enterprise-user-usage", "/billing/meter/get-enterprise-user-usage"]) {
+              const r = await post(base, p, "{}");
+              if (r.status === 401) return { authError: true };
+              if (!r.ok || !r.data) {
+                lastErr = `HTTP ${r.status}`;
+                continue;
+              }
+              const shaped = parseWbResource(r.data, true);
+              if (shaped) return shaped;
+              lastErr = "上游未返回可用额度字段";
+            }
+          }
+          throw new Error(`额度查询失败：${lastErr || "上游无可用响应"}`);
+        }
+        const base = bases[0] || "";
+        const dayStart = new Date(now);
+        dayStart.setHours(0, 0, 0, 0);
+        const dayEnd = new Date(now);
+        dayEnd.setHours(23, 59, 59, 0);
+        // 分页拉全（最多 10 页 × 200，与客户端 fetchAllPages 同口径）
+        const fetchPages = async (p, extra) => {
+          const accounts = [];
+          for (let page = 1; page <= 10; page++) {
+            const r = await post(base, p, JSON.stringify({ PageNumber: page, PageSize: 200, Status: [0, 3], ...extra }));
+            if (r.status === 401) return { authError: true, accounts };
+            const d = (r.data && (r.data.data || r.data)) || null;
+            if (!r.ok || !d) {
+              return { ok: false, status: r.status, accounts, message: (r.data && (r.data.msg || r.data.message)) || r.message || `HTTP ${r.status}` };
+            }
+            const list = Array.isArray(d.Accounts) ? d.Accounts : [];
+            accounts.push(...list);
+            const total = Number(d.TotalCount) || 0;
+            if (list.length < 200 || (total && accounts.length >= total)) break;
+          }
+          return { ok: true, accounts };
+        };
+        const [summary, paid, free] = await Promise.all([
+          post(base, "/v2/billing/meter/get-user-resource-summary", "{}"),
+          fetchPages("/v2/billing/meter/get-user-resource-paid-packages", { PackageCodes: WB_PAID_PACKAGE_CODES, NeedRenewInfo: true }),
+          fetchPages("/v2/billing/meter/get-user-resource-free-packages", { PackageCodes: WB_FREE_PACKAGE_CODES, SlicePeriodStartTime: fmtTime(dayStart), SlicePeriodEndTime: fmtTime(dayEnd) }),
+        ]);
+        const allAccounts = [...(paid.ok ? paid.accounts : []), ...(free.ok ? free.accounts : [])];
+        if (allAccounts.length) {
+          const shaped = parseWbResource({ Accounts: allAccounts }, false);
+          if (shaped) return shaped;
+        }
+        // paid/free 两路都成功但没有包：明确的 0 余额（不能落到旧端点/报错）
+        if (paid.ok && free.ok) return { credits: 0, expiresAt: 0, packages: [] };
+        // 包明细有失败时用 summary 聚合兜底
+        if (summary.ok && summary.data) {
+          const shaped = parseWbSummary(summary.data);
+          if (shaped) return shaped;
+        }
+        if (summary.status === 401 || paid.authError || free.authError) return { authError: true };
+        // 三路全失败：回退旧单端点
+        const body = JSON.stringify({
+          PageNumber: 1,
+          PageSize: 100,
+          ProductCode: "p_tcaca",
+          Status: [0, 3],
+          PackageEndTimeRangeBegin: fmtTime(now),
+          PackageEndTimeRangeEnd: fmtTime(new Date(now.getTime() + 365 * 101 * 86400000)),
+        });
+        let lastErr = "";
+        for (const b of bases) {
+          for (const p of ["/billing/meter/get-user-resource", "/v2/billing/meter/get-user-resource"]) {
+            const r = await post(b, p, body);
+            if (r.status === 401) return { authError: true };
+            if (!r.ok || !r.data) {
+              lastErr = `HTTP ${r.status}`;
+              continue;
+            }
+            const shaped = parseWbResource(r.data, false);
+            if (shaped) return shaped;
+            lastErr = "上游未返回可用额度字段";
+          }
+        }
+        throw new Error(`额度查询失败：${lastErr || "上游无可用响应"}`);
+      }
+      // 国际版：旧单端点逻辑不动
+      const path = ent ? "/billing/meter/get-enterprise-user-usage" : "/billing/meter/get-user-resource";
       const body = ent
         ? "{}"
         : JSON.stringify({
@@ -1657,11 +1881,7 @@ function makeWorkBuddy(channelId) {
       let lastErr = "";
       for (const base of bases) {
         for (const p of [path, "/v2" + path]) {
-          const r = await httpJson(`${base}${p}`, {
-            method: "POST",
-            headers: this.billingHeaders(account, secrets),
-            body,
-          }).catch((e) => ({ ok: false, status: 0, data: null, message: String((e && e.message) || e) }));
+          const r = await post(base, p, body);
           if (r.status === 401) return { authError: true };
           if (!r.ok || !r.data) {
             lastErr = `HTTP ${r.status}`;
@@ -1719,12 +1939,20 @@ function makeWorkBuddy(channelId) {
      * 实测：code===0 为成功；code!=0 为业务失败（如已签到/未开放）
      */
     async checkinStatus(account, secrets) {
-      const r = await this.billingCall(account, secrets, [
-        "/billing/meter/checkin-activity-status",
-        "/v2/billing/meter/checkin-activity-status",
-        "/billing/meter/checkin-status",
-        "/v2/billing/meter/checkin-status",
-      ], "{}");
+      // 国内版 5.13.2 固定走 /v2 前缀，旧路径留作兜底；国际版保持旧顺序
+      const r = await this.billingCall(account, secrets, channelId === "workbuddy"
+        ? [
+            "/v2/billing/meter/checkin-activity-status",
+            "/billing/meter/checkin-activity-status",
+            "/v2/billing/meter/checkin-status",
+            "/billing/meter/checkin-status",
+          ]
+        : [
+            "/billing/meter/checkin-activity-status",
+            "/v2/billing/meter/checkin-activity-status",
+            "/billing/meter/checkin-status",
+            "/v2/billing/meter/checkin-status",
+          ], "{}");
       const d = (r.data && (r.data.data || r.data)) || null;
       const code = Number((r.data && r.data.code) ?? 0);
       if (!r.ok || !d || (code !== 0 && code !== 200)) {
@@ -1754,10 +1982,9 @@ function makeWorkBuddy(channelId) {
 
     /** 每日签到领取：daily-checkin（code!=0 且幂等码/「已签到」文案 → already，不算失败） */
     async checkin(account, secrets) {
-      const r = await this.billingCall(account, secrets, [
-        "/billing/meter/daily-checkin",
-        "/v2/billing/meter/daily-checkin",
-      ], "{}");
+      const r = await this.billingCall(account, secrets, channelId === "workbuddy"
+        ? ["/v2/billing/meter/daily-checkin", "/billing/meter/daily-checkin"]
+        : ["/billing/meter/daily-checkin", "/v2/billing/meter/daily-checkin"], "{}");
       const code = Number((r.data && r.data.code) ?? 0);
       const msg = String((r.data && (r.data.message || r.data.msg)) || r.message || "");
       const d = (r.data && (r.data.data || r.data)) || null;
@@ -1786,8 +2013,10 @@ function makeWorkBuddy(channelId) {
     },
 
     /** Token 刷新：X-Refresh-Token 头 + 空体 {}（该头只允许出现在此端点）。
-     *  头组对齐上游 RefreshHeaders：CommonHeaders 完整形态（origin/referer/风控闸门/机器指纹）
-     *  + refresh 专属头；X-Auth-Refresh-Source 走 rules 配置（实测后固化为 "workbuddy"） */
+     *  国内版 5.13.2 头组：X-Domain（账号域，缺省取 endpoint 主机名）、X-Refresh-Token、
+     *  X-Auth-Refresh-Source: plugin、X-Request-ID、X-Product: SaaS、X-Client-*、X-Device-Token、
+     *  三段式 UA；不再带 origin/referer/x-machine-id/x-session-id/x-codebuddy-request。
+     *  国际版保持旧头组不动。 */
     async refreshToken(account, secrets) {
       const c = this.cfg();
       if (!secrets.refreshToken) return { ok: false, message: "无 refreshToken，请重新登录或从本机导入" };
@@ -1796,25 +2025,48 @@ function makeWorkBuddy(channelId) {
         const s = String(b || "").replace(/\/+$/, "");
         if (s && !bases.includes(s)) bases.push(s);
       }
-      const origin = c.origin || (channelId === "workbuddy_ai" ? "https://www.workbuddy.ai" : "https://www.codebuddy.cn");
-      const headers = {
-        "content-type": "application/json",
-        accept: "application/json",
-        origin,
-        referer: origin + "/",
-        "user-agent": c.userAgent,
-        "x-requested-with": "XMLHttpRequest",
-        "x-codebuddy-request": "1",
-        "accept-language": channelId === "workbuddy_ai" ? "en-US" : "zh-CN",
-        "x-refresh-token": secrets.refreshToken,
-        "x-auth-refresh-source": c.refreshSource || "plugin",
-      };
-      if (account && account.uid) {
-        const stable = (purpose) => crypto.createHash("sha256").update(`agenthub:${purpose}:${account.uid}`).digest("hex").slice(0, 36);
-        headers["x-machine-id"] = stable("machine");
-        headers["x-session-id"] = stable("session");
-      }
-      if (account && account.enterpriseId) headers["x-enterprise-id"] = account.enterpriseId;
+      const headers = channelId === "workbuddy"
+        ? (() => {
+            const domain = (account && account.domain) || (() => {
+              try { return new URL(bases[0] || c.pluginBase || c.billingBase || "").host; } catch { return ""; }
+            })();
+            const h = {
+              "content-type": "application/json",
+              accept: "application/json",
+              "user-agent": c.userAgent,
+              "x-product": c.deploymentType || "SaaS",
+              ...wbClientIdentityHeaders(c),
+              "x-request-id": wbRequestId(),
+              "x-refresh-token": secrets.refreshToken,
+              "x-auth-refresh-source": c.refreshSource || "plugin",
+            };
+            if (domain) h["x-domain"] = domain;
+            const devToken = wbDeviceToken(account, c);
+            if (devToken) h["x-device-token"] = devToken;
+            return h;
+          })()
+        : (() => {
+            const origin = c.origin || "https://www.workbuddy.ai";
+            const h = {
+              "content-type": "application/json",
+              accept: "application/json",
+              origin,
+              referer: origin + "/",
+              "user-agent": c.userAgent,
+              "x-requested-with": "XMLHttpRequest",
+              "x-codebuddy-request": "1",
+              "accept-language": "en-US",
+              "x-refresh-token": secrets.refreshToken,
+              "x-auth-refresh-source": c.refreshSource || "plugin",
+            };
+            if (account && account.uid) {
+              const stable = (purpose) => crypto.createHash("sha256").update(`agenthub:${purpose}:${account.uid}`).digest("hex").slice(0, 36);
+              h["x-machine-id"] = stable("machine");
+              h["x-session-id"] = stable("session");
+            }
+            if (account && account.enterpriseId) h["x-enterprise-id"] = account.enterpriseId;
+            return h;
+          })();
       let lastErr = "";
       for (const base of bases) {
         const r = await httpJson(`${base}/v2/plugin/auth/token/refresh`, {
@@ -1833,6 +2085,50 @@ function makeWorkBuddy(channelId) {
         lastErr = (r.data && (r.data.message || r.data.msg)) || r.message || `刷新失败 HTTP ${r.status}`;
       }
       return { ok: false, message: lastErr };
+    },
+
+    /** 会话在线保活（5.13.2 SessionPresenceService）：登录后设备上报 + 周期心跳。
+     *  头组 = Authorization + X-Domain + X-Client-* + X-Device-Token，不伪造 chat 头组；
+     *  返回 nextHeartbeatSeconds 供调度器排下一轮。国际版未实证，不实现。 */
+    async presenceCall(account, secrets, url) {
+      const c = this.cfg();
+      if (!url) return { ok: false, status: 0, nextHeartbeatSeconds: 0, message: "未配置会话保活端点" };
+      const headers = {
+        accept: "application/json",
+        "content-type": "application/json",
+        authorization: `Bearer ${secrets.token}`,
+        ...wbClientIdentityHeaders(c),
+      };
+      if (account && account.domain) headers["x-domain"] = account.domain;
+      const devToken = wbDeviceToken(account, c);
+      if (devToken) headers["x-device-token"] = devToken;
+      const r = await httpJson(url, { method: "POST", headers, body: "{}" }).catch((e) => ({
+        ok: false,
+        status: 0,
+        data: null,
+        message: String((e && e.message) || e),
+      }));
+      const d = (r.data && (r.data.data || r.data)) || {};
+      const raw = Number(d.next_heartbeat_seconds ?? d.nextHeartbeatSeconds);
+      const code = Number((r.data && r.data.code) ?? 0);
+      return {
+        ok: r.ok && (code === 0 || code === 200),
+        status: r.status,
+        code,
+        nextHeartbeatSeconds: Number.isFinite(raw) && raw > 0 ? raw : 0,
+        message: (r.data && (r.data.msg || r.data.message)) || r.message || "",
+      };
+    },
+
+    presenceReport(account, secrets) {
+      // 设备上报必须带设备令牌（实测缺令牌上游返回 400 code 10001 invalid device headers），
+      // 没有令牌就直接跳过，避免每轮心跳都白打一次必失败的上报
+      if (!wbDeviceToken(account, this.cfg())) return Promise.resolve({ ok: false, skipped: true, status: 0, nextHeartbeatSeconds: 0, message: "无设备令牌，跳过设备上报" });
+      return this.presenceCall(account, secrets, this.cfg().presenceReportUrl);
+    },
+
+    presenceHeartbeat(account, secrets) {
+      return this.presenceCall(account, secrets, this.cfg().presenceHeartbeatUrl);
     },
   };
 }

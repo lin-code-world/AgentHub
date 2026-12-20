@@ -80,28 +80,39 @@ const DEFAULTS = {
       checkinBase: "https://api.trae.cn",
     },
     workbuddy: {
-      chatUrl: "https://copilot.tencent.com/v2/chat/completions",
-      billingBase: "https://www.codebuddy.cn",
-      // chat 出站 Origin/Referer 基域（originRefererFor 实证 CN=codebuddy.cn）
-      origin: "https://www.codebuddy.cn",
-      // 官方桌面端指纹（逆向实证）：三段式 UA 与 IDE 归属头组，少一项都可能被风控判为网关
-      // 版本取值（2026-10-31 本机实测）：X-IDE-Version / UA 首段都取客户端自身版本，
-      // 客户端源码里就是 `WorkBuddy/${WORKBUDDY_CLIENT_VERSION}`、`WORKBUDDY_CLIENT_VERSION =
-      // process.env.WORKBUDDY_APP_VERSION`（= app.getVersion()），没有第二个取值来源。
-      // 本机 D:\work\WorkBuddy\WorkBuddy.exe 实测 5.9.3（原 5.5.4 已过期）。
-      clientVersion: "5.9.3",
-      // cliVersion 客户端取 resources/cli/package.json 的 version（本机未解出，保留原值待核）。
-      // 三段式 UA 的第三段就取它，别按 clientVersion 一起改。
-      cliVersion: "2.137.1",
-      userAgent: "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.137.1",
-      billingUA: "WorkBuddy/5.9.3",
+      // 2026-12 本机客户端 5.13.2 实测：官方 product.json 与运行缓存 endpoint 均为
+      // https://www.workbuddy.cn（旧域 copilot.tencent.com / www.codebuddy.cn 仍是官方
+      // officialEndpoints 的兜底候选，默认全走主域）。
+      chatUrl: "https://www.workbuddy.cn/v2/chat/completions",
+      billingBase: "https://www.workbuddy.cn",
+      origin: "https://www.workbuddy.cn",
+      // 官方桌面端指纹（逆向实证）：X-IDE-Version / 三段式 UA 首段 / X-Client-Version 都取
+      // 客户端自身版本（app.getVersion() = 5.13.2）；cliVersion 取
+      // resources/app.asar.unpacked/cli/package.json 的 version（2.185.0），三段式 UA 第三段取它。
+      clientVersion: "5.13.2",
+      cliVersion: "2.185.0",
+      userAgent: "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0",
+      // 完整 Electron UA（app.userAgentFallback）：5.12.0 起签到等接口改用完整浏览器形态，
+      // 不再是单段 WorkBuddy/<ver>；Chrome/Electron 版本随客户端打包固定。
+      electronUA: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/5.13.2 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36",
+      // 单段 UA：仅活动 banner 等显式覆写 WorkBuddy/<ver> 的接口使用。
+      billingUA: "WorkBuddy/5.13.2",
       ideName: "WorkBuddy",
-      modelsUrl: "https://copilot.tencent.com/console/enterprises/personal/models",
+      // 第一方请求自动附加的客户端身份头（client-identity.js）：X-Client-Version/Platform/Product
+      clientPlatform: "windows",
+      clientProduct: "WorkBuddy",
+      // 聊天与通用接口的 X-Product 取部署形态（product.json deploymentType = SaaS）
+      deploymentType: "SaaS",
+      modelsUrl: "https://www.workbuddy.cn/v2/enterprises/personal/models",
       // v3 客户端权威目录（主路，含倍率/能力/上下文元数据）：必须用三段式 CLI UA，否则 400 code 12403
-      modelsV3Url: "https://copilot.tencent.com/v3/config",
-      catalogUA: "WorkBuddy/5.9.3 WorkBuddy/5.9.3 CLI/2.137.1",
-      // 登录/账号类插件端点的上游域（与计费域不同，必须单独给）
-      pluginBase: "https://copilot.tencent.com",
+      modelsV3Url: "https://www.workbuddy.cn/v3/config",
+      catalogUA: "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0",
+      // 登录/账号类插件端点的上游域
+      pluginBase: "https://www.workbuddy.cn",
+      // 会话在线保活（5.13.2 SessionPresenceService）：登录后上报一次设备，随后按服务端下发的
+      // next_heartbeat_seconds 周期心跳（10s~3600s，默认 30s）
+      presenceReportUrl: "https://www.workbuddy.cn/v2/plugin/auth/sessions/report",
+      presenceHeartbeatUrl: "https://www.workbuddy.cn/v2/plugin/auth/sessions/heartbeat",
       // 刷新渠道标识（两处口径不一致："plugin" 与 "workbuddy"，实测后固化）
       refreshSource: "plugin",
       // X-Device-Token 设备风控头兜底值（优先级：账号 deviceToken > 此处 > data 目录 device_token.txt）
