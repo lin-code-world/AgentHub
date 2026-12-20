@@ -580,7 +580,9 @@ const trae = {
     return { ok: false, message: lastErr || "目录拉取失败" };
   },
 
-  /** 完整请求头指纹（逐字段对齐实测抓包，缺任何一项都可能被上游风控识别为非官方客户端） */
+  /** 完整请求头指纹（逐字段对齐 3.4.38 客户端 harness 实测抓包，缺任何一项都可能被上游风控识别为非官方客户端）：
+   *  x-app-version / x-ide-version / app-version 取客户端版本（3.4.38），
+   *  x-app-version-code / x-ide-version-code 取 traeVersionCode（20250325）；新版不再发 x-uid。 */
   headers(account, secrets) {
     const c = this.cfg();
     const { deviceId, machineId } = deviceIds(account);
@@ -594,7 +596,7 @@ const trae = {
       "x-ide-token": secrets.token,
       "x-cloudide-token": secrets.token,
       "x-app-id": c.appId,
-      "x-app-version": "default",
+      "x-app-version": c.ideVersion,
       "x-app-version-code": c.ideVersionCode,
       "x-ide-version": c.ideVersion,
       "x-ide-version-code": c.ideVersionCode,
@@ -618,9 +620,24 @@ const trae = {
       "x-request-id": `req_${crypto.randomUUID().replace(/-/g, "")}`,
       // referer 在 chat() 里按实际请求 URL 覆盖（同源伪装）
     };
-    // X-Uid 官方客户端恒带（SOLOHeaders 实证），缺了是风控识别点
-    if (account && account.uid) h["x-uid"] = String(account.uid);
     return h;
+  },
+
+  /** UG / pay 域请求头（签到、余额等）：对齐 3.4.38 客户端 _buildRequestConfig + _applyUgDeviceHeaders：
+   *  Content-Type + Authorization(Cloud-IDE-JWT) + 设备头 + x-app-version；不带 chat 专属头。 */
+  ugHeaders(account, secrets, generation = 0) {
+    const c = this.cfg();
+    const { deviceId } = deviceIds(account, generation);
+    return {
+      "content-type": "application/json",
+      "accept": "application/json",
+      "authorization": `Cloud-IDE-JWT ${secrets.token}`,
+      "x-device-id": deviceId,
+      "x-device-brand": c.deviceBrand || "CREFG-XX",
+      "x-device-type": "windows",
+      "x-os-version": c.osVersion || "Windows 11 Home China",
+      "x-app-version": c.ideVersion,
+    };
   },
 
   /** 统一走 solo_agent。 */
@@ -823,9 +840,9 @@ const trae = {
    */
   async queryCredits(account, secrets) {
     const c = this.cfg();
-    const { deviceId } = deviceIds(account);
-    const headers = { ...this.headers(account, secrets), "x-user-region": "CN", "x-device-id": deviceId };
-    const body = "{}";
+    const headers = this.ugHeaders(account, secrets);
+    // 3.4.38 客户端：body 带 require_usage:true + req_source:1（IDE）
+    const body = JSON.stringify({ require_usage: true, req_source: 1 });
     let lastErr = "";
     for (const base of candidateOrigins(c)) {
       for (const path of ["/trae/api/v2/pay/ide_user_ent_usage", "/trae/api/v1/pay/ide_user_ent_usage"]) {
@@ -856,12 +873,20 @@ const trae = {
     throw new Error(`额度查询失败：${lastErr || "上游无可用响应"}`);
   },
 
-  /** 签到状态：GET+did（cockpit 现行）为主，POST+Cloud-IDE-JWT 兜底；code 1001 = 签到服务对该账号不开放 */
+  /** 签到状态：3.4.38 客户端固定 POST + Cloud-IDE-JWT + 设备头 + body {req_source:1}；
+   *  旧版 GET+did 仅作兜底；code 1001 = 签到服务对该账号不开放 */
   async checkinStatus(account, secrets) {
     const c = this.cfg();
-    const { deviceId } = deviceIds(account, checkinDeviceGeneration(account));
+    const gen = checkinDeviceGeneration(account);
+    const { deviceId } = deviceIds(account, gen);
     const base = c.checkinBase || "https://api.trae.cn";
     const tries = [
+      {
+        url: `${base}/trae/api/v2/ug/checkin_credits/status`,
+        method: "POST",
+        headers: this.ugHeaders(account, secrets, gen),
+        body: JSON.stringify({ req_source: 1 }),
+      },
       {
         url: `${base}/trae/api/v2/ug/checkin_credits/status?did=${encodeURIComponent(deviceId)}`,
         method: "GET",
@@ -874,16 +899,11 @@ const trae = {
           "x-user-region": "CN",
         },
       },
-      {
-        url: `${base}/trae/api/v2/ug/checkin_credits/status`,
-        method: "POST",
-        headers: { authorization: `Cloud-IDE-JWT ${secrets.token}`, "x-user-region": "CN", "x-device-id": deviceId },
-      },
     ];
     let lastMsg = "";
     for (const t of tries) {
       const opts = { method: t.method, headers: { "content-type": "application/json", accept: "application/json", ...t.headers } };
-      if (t.method === "POST") opts.body = "{}";
+      if (t.body) opts.body = t.body;
       const r = await httpJson(t.url, opts).catch((e) => ({ ok: false, status: 0, data: null, message: String((e && e.message) || e) }));
       const code = Number((r.data && r.data.code) ?? 0);
       const msg = String((r.data && r.data.message) || r.message || "");
@@ -910,24 +930,15 @@ const trae = {
     return { ok: false, message: lastMsg || "查询签到状态失败" };
   },
 
-  /** 签到领取：code 1001 = 服务不开放；「已签到」文案 = 幂等成功；9074 = 设备级限流（调用方换设备号重试） */
+  /** 签到领取：3.4.38 客户端固定 POST + Cloud-IDE-JWT + 设备头 + body {req_source:1}；
+   *  code 1001 = 服务不开放；「已签到」文案 = 幂等成功；9074 = 设备级限流（调用方换设备号重试） */
   async checkin(account, secrets) {
     const c = this.cfg();
-    const { deviceId } = deviceIds(account, checkinDeviceGeneration(account));
     const base = c.checkinBase || "https://api.trae.cn";
     const r = await httpJson(`${base}/trae/api/v2/ug/checkin_credits/claim`, {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        accept: "application/json",
-        authorization: `Cloud-IDE-JWT ${secrets.token}`,
-        "x-user-region": "CN",
-        "x-device-id": deviceId,
-        origin: "https://www.trae.cn",
-        referer: "https://www.trae.cn/",
-        "x-app-type": "trae",
-      },
-      body: "{}",
+      headers: this.ugHeaders(account, secrets, checkinDeviceGeneration(account)),
+      body: JSON.stringify({ req_source: 1 }),
     }).catch((e) => ({ ok: false, status: 0, data: null, message: String((e && e.message) || e) }));
     const code = Number((r.data && r.data.code) ?? 0);
     const msg = String((r.data && r.data.message) || r.message || "");
@@ -997,8 +1008,8 @@ const trae = {
     const c = this.cfg();
     const r = await httpJson(c.userInfoUrl, {
       method: "POST",
-      headers: { "content-type": "application/json", "authorization": `Cloud-IDE-JWT ${token}`, "user-agent": c.userAgent },
-      body: "{}",
+      headers: { "content-type": "application/json", "authorization": `Cloud-IDE-JWT ${token}`, "x-cloudide-token": token, "user-agent": c.userAgent },
+      body: JSON.stringify({ ReqSource: "IDE", IDEVersion: c.ideVersion, GetUIDFusionInfo: true }),
     });
     const d = r.data && (r.data.data || r.data);
     if (r.ok && d) {

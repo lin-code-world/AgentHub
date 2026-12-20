@@ -95,8 +95,9 @@ function wbAuthDir() {
 
 /** Trae 四件套的应用目录名（与官方安装目录同名；渠道只认自己那一份） */
 const TRAE_APP_DIRS = {
-  // 渠道 trae 代理的就是 Trae SOLO CN；同机上的 Trae / TRAE SOLO 登录态与 SOLO 接口不通用，不混入
-  trae: ["TRAE SOLO CN", "Trae", "trae"],
+  // 3.4.38 起 Trae CN 客户端已合并 SOLO 形态（本机实测 Trae CN 登录态可直接调 trae 接口），
+  // 扫描时优先取 Trae CN，其次才是 SOLO CN / 旧目录名
+  trae: ["Trae CN", "TRAE SOLO CN", "Trae", "trae"],
   trae_cn: ["Trae CN", "Trae", "trae"],
   trae_solo_cn: ["TRAE SOLO CN", "Trae", "trae"],
 };
@@ -988,7 +989,7 @@ function buildTraeAuthUrl(host, opts) {
   q.set("x_device_type", "windows");
   q.set("x_os_version", c.osVersion || "Windows 11 Home China");
   q.set("x_env", "prod");
-  q.set("x_app_version", c.authAppVersion || "3.5.66");
+  q.set("x_app_version", c.authAppVersion || "3.4.38");
   q.set("x_app_type", "stable");
   q.set("code_challenge", opts.challenge);
   q.set("code_challenge_method", "S256");
@@ -1179,7 +1180,7 @@ async function exchangeTraeAuthCode(authCode, sessionOrVerifier, cbHost) {
     DeviceType: "PC",
     DeviceName: "PC",
     DeviceModel: c.deviceBrand || "CREFG-XX",
-    ClientVersion: c.authAppVersion || "3.5.66",
+    ClientVersion: c.authAppVersion || "3.4.38",
     DevicePublicKey: devicePublicKey,
     DeviceBrand: "Microsoft",
     DeviceCPU: "",
@@ -1192,7 +1193,7 @@ async function exchangeTraeAuthCode(authCode, sessionOrVerifier, cbHost) {
     AuthCode: authCode,
     CodeVerifier: codeVerifier,
     DeviceInfo: deviceInfo,
-    IDEVersion: c.authAppVersion || "3.5.66",
+    IDEVersion: c.authAppVersion || "3.4.38",
   });
 
   const origins = Array.isArray(c.accountOrigins) && c.accountOrigins.length ? c.accountOrigins : ["https://api.trae.cn", "https://api.trae.com.cn"];

@@ -58,10 +58,14 @@ const DEFAULTS = {
       mirrorModelsUrl: "",
       userAgent: "TraeClient/TTNet",
       appId: "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8",
-      ideVersion: "0.1.50",
+      // 2026-12 本机 Trae CN 3.4.38 实测（resources/app/product.json）：
+      // appVersion=3.4.38（x-ide-version / app-version / IDEVersion）、
+      // tronBuildVersion=2.3.119685、vscodeVersion=1.107.1、packageType=stable_cn。
+      // ideVersionCode 保持 20260811：它是聊天头 x-ide-version-code（客户端远端下发的
+      // version_code），实测改成 product.json 的 traeVersionCode(20250325) 聊天会返回 4001。
+      ideVersion: "3.4.38",
       ideVersionCode: "20260811",
       clientId: "en1oxy7wnw8j9n",
-      // ===== 登录（OAuth 授权页）专用：与对话头上报的版本号不是一套，别混用 =====
       // 登录主机优先由官方 GetLoginGuidance 下发，下面是下发失败时的兜底域
       loginHost: "https://www.trae.cn",
       loginGuidanceUrls: [
@@ -69,8 +73,8 @@ const DEFAULTS = {
         "https://api.trae.com.cn/cloudide/api/v3/trae/GetLoginGuidance",
         "https://www.trae.cn/cloudide/api/v3/trae/GetLoginGuidance",
       ],
-      // 授权地址里的 x_app_version / ExchangeToken 的 IDEVersion
-      authAppVersion: "3.5.66",
+      // 授权地址里的 x_app_version / ExchangeToken 的 IDEVersion（3.4.38 客户端源码均取 appVersion）
+      authAppVersion: "3.4.38",
       pluginVersion: "local",
       deviceBrand: "CREFG-XX",
       osVersion: "Windows 11 Home China",
