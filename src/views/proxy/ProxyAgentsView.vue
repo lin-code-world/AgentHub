@@ -714,7 +714,7 @@ function checkinRowText(acc: ProxyAccount): string {
   if (st === "pending") return "待到点重试";
   if (st === "closed") return "活动未开启";
   if (st === "done") return acc.checkin?.unavailable ? "不开放" : L.shortDone;
-  if (st === "fail") return L.shortFail;
+  if (st === "fail") return `重新${L.shortRun}`;
   return L.shortRun;
 }
 
@@ -725,9 +725,9 @@ function checkinRowTitle(acc: ProxyAccount): string {
   if (st === "pending") return "当前不在领取窗口（每日 10:00 UTC+8 刷新），已安排到点自动重试；点开查看详情";
   if (st === "closed") return "ZCode 领取活动未开启（上游当前没有可领取的奖励）；可点工具栏「领取」手动重试，或到「自动签到」里把时间改到你想要的时间点";
   if (st === "done") return `点开查看今日${L.detail}`;
-  if (st === "fail") return "点开查看本次失败原因";
+  if (st === "fail") return `点击重新${L.shortRun}（上次失败：${acc.checkin?.message || "未知原因"}）`;
   if (acc.channel === "workbuddy_ai") return "国际版无每日签到，点此领一次性加油包";
-  if (acc.channel === "raccoon") return "登录送积分（幂等，锁定当日积分 7 天）";
+  if (acc.channel === "raccoon") return "每日积分领取（需过一次阿里云人机校验，领取后锁定 7 天）";
   if (acc.channel === "modelscope") return "执行每日任务：会话触碰（登录 200 + 绑云 50）+ 收藏/喜欢至 20 次（+40 魔粒）。点赞是公开星标动作";
   if (acc.channel === "lobster") return "每日签到领 100 积分（常驻活动，需客户端版本 ≥ 2026.9.4）";
   if (acc.channel === "dumate") return "领取每日登录奖励积分（每天一次，由接口直接领取，无需客户端在线）";
@@ -735,9 +735,10 @@ function checkinRowTitle(acc: ProxyAccount): string {
   return "对该账号执行每日签到";
 }
 
-/** 行内按钮点击：未签到 → 立即执行；已完成/失败 → 弹今日详情 / 失败原因 */
+/** 行内按钮点击：未签到/失败 → 立即执行（失败可重试）；已完成等 → 弹今日详情 */
 function onRowCheckin(acc: ProxyAccount) {
-  if (checkinRowState(acc) === "todo") void runCheckinAccount(acc);
+  const st = checkinRowState(acc);
+  if (st === "todo" || st === "fail") void runCheckinAccount(acc);
   else checkinDetail.value = acc;
 }
 
@@ -2086,7 +2087,7 @@ onUnmounted(() => {
                       <button
                         class="btn-link btn-sm"
                         :class="{ 'ck-done': checkinRowState(acc) === 'done' || checkinRowState(acc) === 'pending', 'ck-fail': checkinRowState(acc) === 'fail' }"
-                        :disabled="checkinBusy && checkinRowState(acc) === 'todo'"
+                        :disabled="checkinBusy && (checkinRowState(acc) === 'todo' || checkinRowState(acc) === 'fail')"
                         @click="onRowCheckin(acc)"
                       >
                         {{ checkinRowText(acc) }}

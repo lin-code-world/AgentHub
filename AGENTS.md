@@ -105,11 +105,8 @@ conventional 前缀（`feat(gateway): …` / `fix(proxy): …`）。
   元数据 / 依赖客户端进程的这些能力，在目标环境里一律不可用。需要的这类数据只有两条路——随包内置到
   `electron/backend/proxy/assets/`，或者运行时从上游拉取并落盘到数据目录（`config.dataDir()`），
   读不到时必须能降级且如实告警，不能因此让请求失败或让账号被误判。
-- **Qoder 渠道对上述约束的例外走「打包预提取」**：其请求签名依赖客户端内置 wasm，构建前先跑
-  `scripts/stage-qoder-signer.cjs`（已嵌进 `electron:build` / `electron:pack`）：本机装了 Qoder 客户端就现场提取签名器烘进
-  `build/qoder-signer/`（gitignore，约 33MB），随包进 `resources/`；本机没装则回退 `AGENTHUB_QODER_SIGNER_SRC` 或
-  `%APPDATA%\AgentApiGateway\proxy\qoder-signer` 的现成缓存，两者都没有直接失败不静默。跨机传 Qoder 号用 Go 写的导出工具
-  `tools/qoder-export/`（Windows 专用，编译产物 `qoder-export.exe` 已入库随包）。
+- 标准 `electron:build` / `electron:pack` 只构建前端并运行 electron-builder，不读取本机 ZCode 记录，也不准备或打包 Qoder 签名器、导出工具。
+  ZCode / Qoder 的渠道代码与专项脚本仍保留；安装包不包含 Qoder 签名资源，因此该包不提供 Qoder 请求签名能力。
 - 调试远程实例：网关暴露 `GET /status` 调试接口（返回各渠道号池 / 健康降级 / 今日统计等内部状态，排查问题用）。
   默认开放但需带管理令牌（`Authorization: Bearer <令牌>` 或 `x-admin-token: <令牌>`，令牌 = 「设置 · 局域网访问」复制的那个），
   不带或带错令牌返回 401。远程实例要把「绑定地址」设为局域网开放（0.0.0.0）其他电脑才连得上；

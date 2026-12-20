@@ -38,9 +38,14 @@ function jsStr(v) {
   return JSON.stringify(v == null ? "" : v).replace(/</g, "\\u003c");
 }
 
-/** 验证窗页面（内联 HTML：加载阿里云官方 SDK，无感优先、超时或失败转交互式） */
-function captchaHtml(sceneId, region, prefix) {
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"><title>ZCode 人机校验</title>
+/** 验证窗页面（内联 HTML：加载阿里云官方 SDK，无感优先、超时或失败转交互式）
+ *  verifyMode=callback：给需要 captchaVerifyCallback 的渠道用（小浣熊每日积分领取来自
+ *  官方客户端 1.3.5 的 popup 滑块，success 回调在此模式下不会被 SDK 调用） */
+function captchaHtml(sceneId, region, prefix, opts) {
+  const o = opts || {};
+  const verifyMode = String(o.verifyMode || "success");
+  const title = String(o.windowTitle || "ZCode 人机校验");
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8"><title>${title}</title>
 <style>
   html,body{margin:0;background:#0f172a;color:#e2e8f0;font-family:system-ui,"PingFang SC","Microsoft YaHei UI",sans-serif;user-select:none}
   .wrap{display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;gap:14px;padding:24px;box-sizing:border-box}
@@ -61,11 +66,12 @@ function captchaHtml(sceneId, region, prefix) {
   <div id="cap-detail">请在弹出的阿里云验证码界面完成验证</div>
 </div>
 <div id="cap-holder"></div>
-<button id="cap-btn" hidden>点击完成验证</button>
+<button id="cap-btn">点击完成验证</button>
 </div>
 <script>
   var SDK_URL = "https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js";
   var SDK_LOAD_TIMEOUT_MS = ${SDK_LOAD_TIMEOUT_MS};
+  var VERIFY_MODE = ${jsStr(verifyMode)};
   var $dot = document.getElementById("cap-dot"), $status = document.getElementById("cap-status"),
       $detail = document.getElementById("cap-detail"), $btn = document.getElementById("cap-btn");
   function status(t, tone){ $status.textContent = t; $dot.className = "dot" + (tone === "ok" ? " ok" : tone === "err" ? " err" : ""); }
@@ -75,7 +81,7 @@ function captchaHtml(sceneId, region, prefix) {
     if (submitted || !param) return;
     submitted = true;
     clearTimeout(timer);
-    status("校验通过，正在恢复账号…", "ok");
+    status("校验通过，正在完成领取…", "ok");
     detail("验证码核销完成，窗口即将自动关闭");
     window.__zcodeCaptchaSubmit(String(param));
   }
@@ -87,7 +93,7 @@ function captchaHtml(sceneId, region, prefix) {
     $btn.focus();
     if (why && typeof why === "string") detail(String(why).slice(0, 120));
   }
-  function fail(msg){ status(msg, "err"); detail("可关闭本窗口后重新点击「过码」"); window.__zcodeCaptchaFail(msg); }
+  function fail(msg){ status(msg, "err"); detail("可关闭本窗口后重新点击重试"); window.__zcodeCaptchaFail(msg); }
   function loadSdk(){
     return new Promise(function(resolve, reject){
       var settled = false;
@@ -106,26 +112,54 @@ function captchaHtml(sceneId, region, prefix) {
       document.head.appendChild(s);
     });
   }
-  loadSdk().then(function(){
+  // 官方客户端在加载 SDK 脚本之前就设置 AliyunCaptchaConfig；SDK 加载时会读取它。
+  // 放到 loadSdk().then 里设置太晚，SDK 可能已按默认配置初始化，容易一直要求滑块。
+  if (!window.AliyunCaptchaConfig) {
     window.AliyunCaptchaConfig = { region: ${jsStr(region || "")}, prefix: ${jsStr(prefix || "")} };
+  }
+  loadSdk().then(function(){
     status("正在进行人机校验…");
-    window.initAliyunCaptcha({
+    var config = {
       SceneId: ${jsStr(sceneId || "")},
       mode: "popup",
-      language: "zh-CN",
+      language: "cn",
       showErrorTip: false,
+      slideStyle: { width: 320, height: 40 },
+      rem: Math.min(1, (window.innerWidth - 32) / 320),
       element: "#cap-holder",
       button: "#cap-btn",
       getInstance: function(instance){
+        if (VERIFY_MODE === "callback") {
+          /* 与官方客户端一致：点击触发按钮，由阿里云 SDK 自行决定无感通过或弹出滑块；
+           不调用 instance.show() 强制显示滑块，否则会把可无感通过的请求变成人工验证 */
+          try { $btn.click(); } catch (e) {}
+          timer = setTimeout(function(){ interactive(); }, 4000);
+          return;
+        }
         if (instance && typeof instance.startTracelessVerification === "function") {
           instance.startTracelessVerification();
           timer = setTimeout(function(){ interactive(); }, 4000);
         } else { interactive(); }
       },
-      success: function(param){ submitParam(typeof param === "string" ? param : (param && param.captchaVerifyParam)); },
+      /* 仅 callback 模式才挂 captchaVerifyCallback（SDK 一旦见到它就走该模式、不再走 success，
+       会让 zcode 的 success 路径拿不到参数）；success 模式保持原样 */
+      success: function(param){ if (VERIFY_MODE !== "callback") submitParam(typeof param === "string" ? param : (param && param.captchaVerifyParam)); },
       fail: function(p){ interactive(p); },
-      onError: function(p){ interactive(p); }
-    });
+      onError: function(p){ interactive(p); },
+      onClose: function(reason){
+        if (!reason || reason === "userDismiss") {
+          try { window.__zcodeCaptchaFail("已取消人机校验"); } catch (e) {}
+        }
+      }
+    };
+    if (VERIFY_MODE === "callback") {
+      config.captchaVerifyCallback = function(param){
+        var p = typeof param === "string" ? param : (param && JSON.stringify(param));
+        return window.__zcodeCaptchaVerify(p || "");
+      };
+      config.onBizResultCallback = function(){ window.__zcodeCaptchaBizResult(); };
+    }
+    window.initAliyunCaptcha(config);
   }).catch(function(e){ fail(e && e.message || "验证码 SDK 初始化失败"); });
 </script></body></html>`;
 }
@@ -134,8 +168,8 @@ function captchaHtml(sceneId, region, prefix) {
  * 跑一次人机校验，拿 captchaVerifyParam。
  * 无论窗口内部发生什么（网络挂起/用户不管/页面崩溃），保证在 SOLVE_WATCHDOG_MS 内 settle。
  * @param {{sceneId:string, region?:string, prefix?:string}} cfg 上游 client/configs 下发的 captcha 段
- * @param {{forceShow?:boolean}} [opts]
- * @returns {Promise<{ok:true, verifyParam:string, region:string} | {ok:false, message:string}>}
+ * @param {{forceShow?:boolean, auto?:boolean, onVerify?:(verifyParam:string)=>Promise<object>}} [opts]
+ * @returns {Promise<{ok:true, verifyParam:string, region:string, claimResult?:object} | {ok:false, needCaptcha?:boolean, claimResult?:object, message:string}>}
  */
 function solveCaptcha(cfg, opts) {
   if (!cfg || !cfg.sceneId) return Promise.resolve({ ok: false, message: "验证码配置缺失（sceneId 为空）" });
@@ -148,8 +182,11 @@ function solveCaptcha(cfg, opts) {
   if (pending) {
     return pending.then(() => solveCaptcha(cfg, opts), () => solveCaptcha(cfg, opts)); // 排队：前一个结束后接着跑
   }
-  const forceShow = !!(opts && opts.forceShow);
+  const auto = !!(opts && opts.auto);
+  const forceShow = !auto && !!(opts && opts.forceShow);
   const run = new Promise((resolve) => {
+    const verifyMode = String((cfg && cfg.verifyMode) || "success");
+    const winTitle = verifyMode === "callback" ? "小浣熊人机校验（阿里云验证码）" : "ZCode 人机校验（阿里云验证码）";
     const win = new BrowserWindow({
       width: 440,
       height: 380,
@@ -159,7 +196,7 @@ function solveCaptcha(cfg, opts) {
       maximizable: false,
       alwaysOnTop: forceShow,
       autoHideMenuBar: true,
-      title: "ZCode 人机校验（阿里云验证码）",
+      title: winTitle,
       webPreferences: {
         sandbox: true,
         contextIsolation: true,
@@ -171,6 +208,8 @@ function solveCaptcha(cfg, opts) {
       try { win.focus(); } catch { /* 忽略 */ }
     }
     let settled = false;
+    let claimResult = null;
+    let verifyPending = null;
     // 全部定时器统一挂在这里，done() 一处清干净，任何收口路径都不会留悬挂定时器
     let showTimer = null;
     let watchdog = null;
@@ -179,16 +218,21 @@ function solveCaptcha(cfg, opts) {
       settled = true;
       if (showTimer) clearTimeout(showTimer);
       if (watchdog) clearTimeout(watchdog);
-      try { ipcMain.removeAllListeners("zcode-captcha-submit"); ipcMain.removeAllListeners("zcode-captcha-fail"); } catch { /* 已清 */ }
+      try { ipcMain.removeAllListeners("zcode-captcha-submit"); ipcMain.removeAllListeners("zcode-captcha-fail"); ipcMain.removeAllListeners("zcode-captcha-biz-result"); } catch { /* 已清 */ }
+      try { ipcMain.removeHandler("zcode-captcha-verify"); } catch { /* 已清 */ }
       try { if (!win.isDestroyed()) win.destroy(); } catch { /* 已关 */ }
       resolve(result);
     };
     // 总体看门狗：等的是外部网络 + 用户操作，两者都不可控——超时强制失败关窗，
     // 保证调用方（过码按钮 / 签到二段流）的 await 必然 settle
     watchdog = setTimeout(() => {
+      if (auto) {
+        done({ ok: false, needCaptcha: true, skipped: true, message: "自动人机校验未通过：需要人工完成滑块验证" });
+        return;
+      }
       done({ ok: false, message: `人机校验超时（${Math.round(SOLVE_WATCHDOG_MS / 1000)}s 未完成），窗口已自动关闭，请重试` });
     }, SOLVE_WATCHDOG_MS);
-    // 非强制显示时，先等 1.2s，未完成则转显示
+    // 非强制显示时，先等 1.2s 尝试无感；未完成则转显示（自动模式也显示，便于手动完成滑块）
     if (!forceShow) {
       showTimer = setTimeout(() => {
         try { if (!win.isDestroyed() && !settled) { win.show(); win.focus(); } } catch { /* 已关 */ }
@@ -197,6 +241,35 @@ function solveCaptcha(cfg, opts) {
     ipcMain.once("zcode-captcha-submit", (_e, param) => {
       done({ ok: true, verifyParam: String(param || ""), region: String(cfg.region || "") });
     });
+    if (verifyMode === "callback") {
+      ipcMain.handle("zcode-captcha-verify", async (_e, param) => {
+        if (verifyPending) return verifyPending;
+        verifyPending = (async () => {
+          try {
+            claimResult = typeof opts.onVerify === "function" ? await opts.onVerify(String(param || "")) : { ok: false, message: "未配置领取结果处理" };
+            return { captchaResult: !claimResult.needCaptcha, bizResult: !!claimResult.ok };
+          } catch (e) {
+            claimResult = { ok: false, message: String((e && e.message) || e) };
+            return { captchaResult: true, bizResult: false };
+          } finally {
+            verifyPending = null;
+          }
+        })();
+        return verifyPending;
+      });
+      ipcMain.on("zcode-captcha-biz-result", () => {
+        if (claimResult && claimResult.needCaptcha) {
+          // 自动模式不保留重试窗口，领取又要求验证时立即收口，别让定时任务白等看门狗
+          if (auto) done({ ok: false, needCaptcha: true, skipped: true, claimResult, message: claimResult.message || "自动人机校验未通过：需要人工完成滑块验证" });
+          return;
+        }
+        if (claimResult && claimResult.ok) {
+          done({ ok: true, verifyParam: "", region: String(cfg.region || ""), claimResult });
+        } else {
+          done({ ok: false, needCaptcha: !!(claimResult && claimResult.needCaptcha), message: (claimResult && claimResult.message) || "每日积分领取未成功", claimResult });
+        }
+      });
+    }
     ipcMain.once("zcode-captcha-fail", (_e, message) => {
       done({ ok: false, message: String(message || "人机校验失败") });
     });
@@ -205,7 +278,7 @@ function solveCaptcha(cfg, opts) {
     // 沙箱页崩溃 / 死循环：立刻失败收口，不等看门狗
     win.webContents.on("render-process-gone", () => done({ ok: false, message: "验证页进程异常退出，请重试" }));
     win.on("unresponsive", () => done({ ok: false, message: "验证页无响应，已关闭，请重试" }));
-    win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(captchaHtml(cfg.sceneId, cfg.region, cfg.prefix))}`).catch((e) => done({ ok: false, message: String((e && e.message) || e) }));
+    win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(captchaHtml(cfg.sceneId, cfg.region, cfg.prefix, { verifyMode }))}`).catch((e) => done({ ok: false, message: String((e && e.message) || e) }));
   });
   pending = run.finally(() => {
     pending = null;

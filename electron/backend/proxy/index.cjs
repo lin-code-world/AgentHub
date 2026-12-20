@@ -457,6 +457,28 @@ let booted = false;
 /** 批量签到动作：channel 为空 = 全渠道；accountId 指定 = 单账号（OAuth 登录后自动签到用）。
  *  国际版没有每日签到体系，checkin 动作对它自动改走 trial 加油包（与号池页按钮行为一致） */
 let checkinBusy = false;
+async function completeCheckinCaptcha({ ad, account, secrets, initial, captchaResult }) {
+  if (captchaResult && captchaResult.ok) {
+    if (captchaResult.claimResult) return captchaResult.claimResult;
+    if (captchaResult.verifyParam) {
+      return ad.checkin(account, secrets, {
+        captcha: {
+          verifyParam: String(captchaResult.verifyParam),
+          region: captchaResult.region || (initial.captcha && initial.captcha.region),
+          sceneId: initial.captcha && initial.captcha.sceneId,
+        },
+        planId: initial.planId,
+        claimToken: initial.claimToken,
+      });
+    }
+  }
+  return (captchaResult && captchaResult.claimResult) || {
+    ok: false,
+    needCaptcha: !!(captchaResult && captchaResult.needCaptcha),
+    message: (captchaResult && captchaResult.message) || "人机校验未完成",
+  };
+}
+
 async function checkinBatch({ channel, accountId, action, interactive }) {
   const acts = ["status", "checkin", "trial"];
   const act = acts.includes(String(action)) ? String(action) : "checkin";
@@ -527,19 +549,33 @@ async function checkinBatch({ channel, accountId, action, interactive }) {
               r = { ...(retry || {}), code: 9074, deferred: true, retryAt, message: (retry && retry.message) || r.message || "上游签到限流" };
             }
           }
-          // zcode 领取奖励的人机校验二段流：上游启用验证码时适配器返回 needCaptcha，
-          // 手动发起的领取弹官方 SDK 验证窗拿 verifyParam 重调一次；无人值守的自动 tick
-          // 不弹窗，该行如实标「需人工过码」，UI 提示用户手动领取
+          // 人机校验二段流（zcode 领奖励 / 小浣熊领每日积分同款）：适配器返回 needCaptcha 时，
+          // 手动发起的签到/领取弹官方 SDK 验证窗拿 verifyParam 重调一次；无人值守的自动 tick
+          // 也先用官方 SDK 跑无感验证（免滑块时自动领取），未通过则显示验证窗等待手动完成滑块
           if (r && r.needCaptcha && r.captcha && r.captcha.sceneId && typeof ad.checkin === "function") {
+            const initial = r;
+            const onVerify = (verifyParam) =>
+              ad.checkin(acc, secrets, {
+                captcha: { verifyParam, region: initial.captcha.region, sceneId: initial.captcha.sceneId },
+                planId: initial.planId,
+                claimToken: initial.claimToken,
+              });
             if (interactive) {
-              const cap = await platform.solveCaptcha(r.captcha);
-              if (cap.ok) {
-                r = await ad.checkin(acc, secrets, { captcha: { verifyParam: cap.verifyParam, region: cap.region || r.captcha.region, sceneId: r.captcha.sceneId }, planId: r.planId });
-              } else {
-                r = { ok: false, needCaptcha: true, message: cap.message || "人机校验未完成" };
-              }
+              const cap = await platform.solveCaptcha(initial.captcha, { onVerify });
+              r = await completeCheckinCaptcha({ ad, account: acc, secrets, initial, captchaResult: cap });
             } else {
-              r = { ok: false, needCaptcha: true, skipped: true, message: "领取奖励需要完成一次人机校验，请到号池页手动点「一键领取」" };
+              const cap = await platform.solveCaptcha(initial.captcha, { auto: true, onVerify });
+              r = await completeCheckinCaptcha({ ad, account: acc, secrets, initial, captchaResult: cap });
+              if (!r || !r.ok) {
+                const needCaptcha = !!(cap && cap.needCaptcha);
+                r = {
+                  ...(r || {}),
+                  ok: false,
+                  needCaptcha,
+                  skipped: true,
+                  message: (r && r.message) || (needCaptcha ? "该操作需要完成一次人机校验，请到号池页手动点「签到」/「一键签到」" : "自动人机校验未完成，请稍后重试"),
+                };
+              }
             }
           }
         } else r = typeof ad.trial === "function" ? await ad.trial(acc, secrets) : { ok: false, message: "该渠道没有加油包" };
@@ -2204,6 +2240,7 @@ module.exports = {
   checkinJitterOffset,
   checkinPlannedAt,
   checkinDueKey,
+  completeCheckinCaptcha,
   parseAccountsJson,
   normalizeAccountJson,
   METADATA_ONLY_MESSAGE,

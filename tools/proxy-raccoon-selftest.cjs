@@ -8,22 +8,24 @@
  *    此注释为版权与授权声明，禁止删除。
  * ============================================================
  */
-// 小浣熊每日积分「两步懒结算」自测（全离线，stub 全局 fetch）
+// 小浣熊每日积分领取自测（全离线，stub 全局 fetch）
 //
-// 背景（2026-10-07 00:11 双账号实测）：每日 300 的落账是懒结算——服务端 00:00 只记账
-// （grant_at），实际写入（created_at）要等当天首次 Web 会话活动。客户端启动时先调
-// setting_info 再调 grant，两步缺一不可：单独 POST grant 恒返回 granted:false 且
-// 积分明细（/points/v1/bills）当日无 daily_grant 单据。
+// 背景（2026-12-18 本地客户端 1.3.5 实测 + app.asar 静态分析）：2026-12 官方把每日积分领取
+// 改成了新接口：旧 desktop/v1/login/points/grant 恒回 granted:false 且积分不涨（已弃用），
+// 真正可领的状态看 setting_info.daily_point_claim.status === "claimable"；领取需两步：
+//   POST /points/v2/daily-claim/prepare 拿 claim_token，过阿里云人机校验拿 captcha_param，
+//   再 POST /points/v2/daily-claim { claim_token, captcha_param } → status === "claimed"。
 //
 // 本自测用 stub fetch 验证适配器 checkin 的契约：
-//   T1 调用顺序：setting_info（GET）必须先于 grant（POST）——懒结算顺序
-//   T2 granted:true  → claimed:true / already:false（本次新发放）
-//   T3 granted:false → already:true  / claimed:false（当日已发放，幂等语义）
-//   T4 setting_info 失败不阻断 grant（激活失败时仍要尝试领取）
-//   T5 grant 401 → 凭证失效提示
-//   T6 配置契约：settingUrl 与 grantUrl 同域同通道、均在 raccoon 配置中
+//   T1 资格可领 → 无 captcha 时返回 needCaptcha:true 并带阿里云场景配置（不调旧 grant）
+//   T2 带 captcha.verifyParam 时按 prepare → claim 顺序调用，成功映射 claimed/credit
+//   T3 资格 status=claimed → 幂等成功 already:true，不调 prepare/claim
+//   T4 claim 返回 1000204（已领取）→ 幂等成功 already:true
+//   T5 401 → 凭证失效（不误报）
+//   T6 配置契约：settingUrl / dailyClaimPrepareUrl / dailyClaimUrl 同域同通道
+//   T7 旧 desktop grant 已弃用：可领时也不该再访问它
 //
-// 跑法（与其它自测一致，需 Electron 的 Node）：
+// 跑法（与其它自测一致）：
 //   ELECTRON_RUN_AS_NODE=1 "node_modules/electron/dist/electron.exe" tools/proxy-raccoon-selftest.cjs
 "use strict";
 const fs = require("node:fs");
@@ -62,7 +64,7 @@ function installStub() {
   global.fetch = async (url, opts) => {
     const u = String(url);
     const method = String((opts && opts.method) || "GET").toUpperCase();
-    stubCalls.push({ seq: ++stubSeq, url: u, method, headers: (opts && opts.headers) || {} });
+    stubCalls.push({ seq: ++stubSeq, url: u, method, headers: (opts && opts.headers) || {}, body: (opts && typeof opts.body === "string" ? opts.body : "") });
     for (const r of stubRoutes) {
       if (r.method === method && u.includes(r.urlPart)) {
         return new Response(JSON.stringify(r.body), { status: r.status, headers: { "Content-Type": "application/json" } });
@@ -103,99 +105,288 @@ async function T(name, fn) {
     const c = adapters.get("raccoon").cfg();
     assert.ok(c.settingUrl && c.settingUrl.includes("/office/v3/setting_info"), "settingUrl 应指向 office/v3/setting_info，实际=" + c.settingUrl);
   });
-  await T("T6b raccoon 配置含 grantUrl", () => {
+  await T("T6b raccoon 配置含新每日领取端点", () => {
     const c = adapters.get("raccoon").cfg();
-    assert.ok(c.grantUrl && c.grantUrl.includes("/desktop/v1/login/points/grant"), "grantUrl 应指向 desktop/v1/login/points/grant");
+    assert.ok(c.dailyClaimPrepareUrl && c.dailyClaimPrepareUrl.includes("/points/v2/daily-claim/prepare"), "dailyClaimPrepareUrl 应指向 /points/v2/daily-claim/prepare，实际=" + c.dailyClaimPrepareUrl);
+    assert.ok(c.dailyClaimUrl && c.dailyClaimUrl.includes("/points/v2/daily-claim"), "dailyClaimUrl 应指向 /points/v2/daily-claim，实际=" + c.dailyClaimUrl);
   });
-  await T("T6c setting_info 与 grant 同源（激活与领取必须同会话通道）", () => {
+  await T("T6c setting_info 与每日领取同源（同 Web 会话通道）", () => {
     const c = adapters.get("raccoon").cfg();
-    assert.strictEqual(new URL(c.settingUrl).origin, new URL(c.grantUrl).origin, "两步必须同源");
+    assert.strictEqual(new URL(c.settingUrl).origin, new URL(c.dailyClaimPrepareUrl).origin, "必须同源");
+    assert.strictEqual(new URL(c.settingUrl).origin, new URL(c.dailyClaimUrl).origin, "必须同源");
     assert.ok(c.settingUrl.includes("/api/web/"), "setting_info 走 Web 会话通道");
   });
+  await T("T6e raccoon 配置含阿里云人机校验场景（官方同款 SceneId/prefix/region）", () => {
+    const c = adapters.get("raccoon").cfg();
+    assert.strictEqual(c.captchaSceneId, "1pkmy0x3", "SceneId 应为 1pkmy0x3");
+    assert.strictEqual(c.captchaPrefix, "hk1r5l", "prefix 应为 hk1r5l");
+    assert.strictEqual(c.captchaRegion, "cn", "region 应为 cn");
+  });
 
-  console.log("\n[2] checkin 两步懒结算（stub fetch）");
+  console.log("\n[2] checkin 新两步领取（stub fetch）");
   const acc = { id: "acc-1", uid: "uid-test", name: "T", channel: "raccoon", meta: {} };
   const secrets = { token: "dt-selftest", refreshToken: "drt-selftest" };
   const ad = adapters.get("raccoon");
+  const SI_CLAIMABLE = ok({ available_points: 8627, daily_point_claim: { enabled: true, status: "claimable", points: 300, business_date_timestamp: 1797523200000 } });
+  const SI_CLAIMED = ok({ available_points: 8927, daily_point_claim: { enabled: true, status: "claimed", points: 300, business_date_timestamp: 1797523200000 } });
+  const PREP_OK = ok({ claim_token: "tok-selftest", business_date: "2026-12-18", points: 300 });
+  const CLAIM_OK = ok({ status: "claimed", granted_points: 300, available_points: 8927 });
 
-  await T("T1 setting_info（GET）先于 grant（POST）——懒结算顺序契约", async () => {
+  await T("T1 可领且未带 captcha → 返回 needCaptcha 带阿里云场景，不调旧 grant", async () => {
     stubRoutes = [
-      { urlPart: "/office/v3/setting_info", method: "GET", status: 200, body: ok({ point_grant_popups: [] }) },
-      { urlPart: "/desktop/v1/login/points/grant", method: "POST", status: 200, body: ok({ granted: true, popup: { points: 300 } }) },
+      { urlPart: "/office/v3/setting_info", method: "GET", status: 200, body: SI_CLAIMABLE },
+      { urlPart: "/points/v2/daily-claim/prepare", method: "POST", status: 200, body: PREP_OK },
     ];
     installStub();
     const r = await ad.checkin(acc, secrets);
-    const si = callsOf("/office/v3/setting_info", "GET");
-    const gr = callsOf("/desktop/v1/login/points/grant", "POST");
-    assert.strictEqual(si.length, 1, "setting_info 应恰好调用 1 次，实际 " + si.length);
-    assert.strictEqual(gr.length, 1, "grant 应恰好调用 1 次，实际 " + gr.length);
-    assert.ok(si[0].seq < gr[0].seq, "setting_info 必须先于 grant（懒结算顺序）");
-    assert.strictEqual(r.claimed, true, "granted:true 应映射为 claimed");
-    assert.strictEqual(r.already, false, "granted:true 时 already 应为 false");
+    assert.strictEqual(r.ok, false, "未过码时应 ok=false");
+    assert.strictEqual(r.needCaptcha, true, "应返回 needCaptcha:true");
+    assert.ok(r.captcha && r.captcha.sceneId === "1pkmy0x3", "captcha.sceneId 应为官方场景 1pkmy0x3");
+    assert.strictEqual(r.captcha.prefix, "hk1r5l", "captcha.prefix 应为 hk1r5l");
+    assert.strictEqual(r.captcha.verifyMode, "callback", "官方新版走 captchaVerifyCallback 回调模式");
+    assert.strictEqual(callsOf("/desktop/v1/login/points/grant", "POST").length, 0, "旧 grant 不该再被调用");
+    assert.strictEqual(callsOf("/points/v2/daily-claim/prepare", "POST").length, 1, "弹窗前先准备领取凭证");
+    assert.strictEqual(r.claimToken, "tok-selftest");
   });
 
-  await T("T2 granted:true → 已领取语义", async () => {
+  await T("T2 带 captcha.verifyParam → prepare 先于 claim，成功映射 claimed/credit", async () => {
     stubRoutes = [
-      { urlPart: "/office/v3/setting_info", method: "GET", status: 200, body: ok({}) },
-      { urlPart: "/desktop/v1/login/points/grant", method: "POST", status: 200, body: ok({ granted: true, popup: null }) },
+      { urlPart: "/office/v3/setting_info", method: "GET", status: 200, body: SI_CLAIMABLE },
+      { urlPart: "/points/v2/daily-claim/prepare", method: "POST", status: 200, body: PREP_OK },
+      { urlPart: "/points/v2/daily-claim", method: "POST", status: 200, body: CLAIM_OK },
     ];
+    installStub();
+    const r = await ad.checkin(acc, secrets, { captcha: { verifyParam: '{"sceneId":"1pkmy0x3","certifyId":"cid"}' } });
+    const prep = callsOf("/points/v2/daily-claim/prepare", "POST");
+    const claim = stubCalls.filter((c) => c.method === "POST" && c.url.endsWith("/points/v2/daily-claim"));
+    assert.strictEqual(prep.length, 1, "prepare 应恰好调用 1 次，实际 " + prep.length);
+    assert.strictEqual(claim.length, 1, "claim 应恰好调用 1 次，实际 " + claim.length);
+    assert.ok(prep[0].seq < claim[0].seq, "prepare 必须先于 claim");
+    assert.ok(r.ok, "应 ok");
+    assert.strictEqual(r.claimed, true);
+    assert.strictEqual(r.credit, 300, "credit 应为 granted_points 300");
+    assert.ok(/已领取每日积分/.test(r.message), "message 应为已领取每日积分，实际=" + r.message);
+  });
+
+  await T("T3 资格 status=claimed → 幂等成功，不调 prepare/claim", async () => {
+    stubRoutes = [{ urlPart: "/office/v3/setting_info", method: "GET", status: 200, body: SI_CLAIMED }];
     installStub();
     const r = await ad.checkin(acc, secrets);
     assert.ok(r.ok, "应 ok");
-    assert.strictEqual(r.claimed, true);
-    assert.strictEqual(r.already, false);
-    assert.ok(/已领取/.test(r.message), "message 应为已领取，实际=" + r.message);
+    assert.strictEqual(r.already, true, "already 应为 true");
+    assert.strictEqual(callsOf("/points/v2/daily-claim/prepare", "POST").length, 0, "已领不该再 prepare");
+    assert.strictEqual(callsOf("/points/v2/daily-claim", "POST").length, 0, "已领不该再 claim");
   });
 
-  await T("T3 granted:false → 当日已发放（幂等，不算失败）", async () => {
+  await T("T4 claim 返回 1000204（已领取）→ 幂等成功", async () => {
     stubRoutes = [
-      { urlPart: "/office/v3/setting_info", method: "GET", status: 200, body: ok({}) },
-      { urlPart: "/desktop/v1/login/points/grant", method: "POST", status: 200, body: ok({ granted: false, popup: null }) },
+      { urlPart: "/office/v3/setting_info", method: "GET", status: 200, body: SI_CLAIMABLE },
+      { urlPart: "/points/v2/daily-claim/prepare", method: "POST", status: 200, body: PREP_OK },
+      { urlPart: "/points/v2/daily-claim", method: "POST", status: 400, body: { code: 1000204, message: "already_claimed" } },
     ];
     installStub();
-    const r = await ad.checkin(acc, secrets);
-    assert.ok(r.ok, "幂等返回应 ok=true");
+    const r = await ad.checkin(acc, secrets, { captcha: { verifyParam: "cap-param" } });
+    assert.ok(r.ok, "1000204 应映射为幂等成功");
     assert.strictEqual(r.already, true);
-    assert.strictEqual(r.claimed, false);
-    assert.ok(/已领取过/.test(r.message), "message 应为今日已领取过，实际=" + r.message);
   });
 
-  await T("T4 setting_info 失败不阻断 grant（激活失败仍尝试领取）", async () => {
-    stubCalls = [];
+  await T("T5 401 → 凭证失效提示（不误报为已领取）", async () => {
     stubRoutes = [
-      { urlPart: "/office/v3/setting_info", method: "GET", status: 500, body: { code: 500, message: "boom" } },
-      { urlPart: "/desktop/v1/login/points/grant", method: "POST", status: 200, body: ok({ granted: true, popup: null }) },
+      { urlPart: "/office/v3/setting_info", method: "GET", status: 200, body: SI_CLAIMABLE },
+      { urlPart: "/points/v2/daily-claim/prepare", method: "POST", status: 401, body: { code: 200003, message: "authorization_verify_error" } },
     ];
     installStub();
-    const r = await ad.checkin(acc, secrets);
-    assert.strictEqual(callsOf("/desktop/v1/login/points/grant", "POST").length, 1, "setting_info 失败后 grant 仍应发起");
-    assert.strictEqual(r.claimed, true, "grant 成功应 claimed:true");
+    const r = await ad.checkin(acc, secrets, { captcha: { verifyParam: "cap-param" } });
+    assert.strictEqual(r.ok, false, "应 ok=false");
+    assert.strictEqual(r.already, undefined, "401 不得映射成已领取");
+    assert.ok(/凭证失效/.test(r.message), "应提示凭证失效，实际=" + r.message);
   });
 
-  await T("T5 grant 401 → 凭证失效提示（不误报为已领取）", async () => {
+  await T("T6d claim 请求带 Authorization、平台头与 captcha_param/claim_token", async () => {
     stubRoutes = [
-      { urlPart: "/office/v3/setting_info", method: "GET", status: 200, body: ok({}) },
-      { urlPart: "/desktop/v1/login/points/grant", method: "POST", status: 401, body: { code: 200003, message: "authorization_verify_error" } },
+      { urlPart: "/office/v3/setting_info", method: "GET", status: 200, body: SI_CLAIMABLE },
+      { urlPart: "/points/v2/daily-claim/prepare", method: "POST", status: 200, body: PREP_OK },
+      { urlPart: "/points/v2/daily-claim", method: "POST", status: 200, body: CLAIM_OK },
     ];
     installStub();
-    const r = await ad.checkin(acc, secrets);
-    assert.strictEqual(r.ok, false, "401 应 ok=false");
-    assert.ok(/凭证失效/.test(r.message), "401 应提示凭证失效，实际=" + r.message);
+    await ad.checkin(acc, secrets, { captcha: { verifyParam: "cap-param-xyz" } });
+    const claimCall = stubCalls.find((c) => c.method === "POST" && c.url.endsWith("/points/v2/daily-claim"));
+    assert.ok(claimCall, "应发起 claim 请求");
+    const names = Object.keys(claimCall.headers || {}).map((k) => k.toLowerCase());
+    assert.ok(names.includes("authorization"), "claim 应带 Authorization");
+    assert.ok(names.includes("x-client-platform"), "claim 应带 X-Client-Platform");
+    assert.strictEqual(claimCall.headers["X-Client-Name"], "raccoon-work", "claim 应带官方客户端名称");
+    assert.strictEqual(claimCall.headers["X-Client-Version"], "1.3.6", "claim 应带官方桌面端版本");
+    assert.ok(claimCall.body && claimCall.body.includes("cap-param-xyz") && claimCall.body.includes("tok-selftest"), "请求体应同时带 claim_token 与 captcha_param，实际=" + claimCall.body);
   });
 
-  await T("T6d grant 请求带 Authorization 与平台头（客户端同款最小头集）", async () => {
-    stubCalls = [];
+  await T("T8 复用弹窗前的领取凭证，只提交一次领取", async () => {
     stubRoutes = [
-      { urlPart: "/office/v3/setting_info", method: "GET", status: 200, body: ok({}) },
-      { urlPart: "/desktop/v1/login/points/grant", method: "POST", status: 200, body: ok({ granted: false, popup: null }) },
+      { urlPart: "/office/v3/setting_info", method: "GET", status: 200, body: SI_CLAIMABLE },
+      { urlPart: "/points/v2/daily-claim", method: "POST", status: 200, body: CLAIM_OK },
     ];
     installStub();
-    await ad.checkin(acc, secrets);
-    const gr = callsOf("/desktop/v1/login/points/grant", "POST")[0];
-    // HTTP 头大小写不敏感：适配器用小写 authorization（服务端等价接受）
-    const names = Object.keys(gr.headers || {}).map((k) => k.toLowerCase());
-    assert.ok(names.includes("authorization"), "grant 应带 Authorization，实际头=" + names.join(","));
-    assert.ok(names.includes("x-client-platform"), "grant 应带 X-Client-Platform");
+    const r = await ad.checkin(acc, secrets, { claimToken: "prepared-before-captcha", captcha: { verifyParam: "verified-param" } });
+    assert.strictEqual(r.claimed, true);
+    assert.strictEqual(callsOf("/points/v2/daily-claim/prepare", "POST").length, 0);
+    const claimCalls = stubCalls.filter((c) => c.url.endsWith("/points/v2/daily-claim"));
+    assert.strictEqual(claimCalls.length, 1);
+    assert.deepStrictEqual(JSON.parse(claimCalls[0].body), { claim_token: "prepared-before-captcha", captcha_param: "verified-param" });
+  });
+
+  await T("T9 小浣熊回调等待领取结果，ZCode 保留 success 路径", async () => {
+    const vm = require("node:vm");
+    const { EventEmitter } = require("node:events");
+    async function openCaptcha(cfg, opts) {
+      const ipcMain = new EventEmitter();
+      const handlers = new Map();
+      ipcMain.handle = (name, fn) => handlers.set(name, fn);
+      ipcMain.removeHandler = (name) => handlers.delete(name);
+      let win, sdkConfig;
+      const page = { console, setTimeout, clearTimeout, innerWidth: 440 };
+      page.window = page;
+      const nodes = new Map();
+      page.document = {
+        getElementById(id) {
+          if (!nodes.has(id)) nodes.set(id, { textContent: "", className: "", focus() {}, click() { this.clicked = (this.clicked || 0) + 1; } });
+          return nodes.get(id);
+        },
+        createElement: () => ({ remove() {} }),
+        head: { appendChild: (script) => { page.__aliyunConfigAtLoad = page.AliyunCaptchaConfig ? JSON.parse(JSON.stringify(page.AliyunCaptchaConfig)) : null; script.onload(); } },
+      };
+      page.initAliyunCaptcha = (config) => { sdkConfig = config; };
+      class BrowserWindow extends EventEmitter {
+        constructor(options) { super(); win = this; this.webContents = new EventEmitter(); this.destroyed = false; this.shown = false; this.options = options || {}; }
+        isDestroyed() { return this.destroyed; }
+        destroy() { this.destroyed = true; this.emit("closed"); }
+        show() { this.shown = true; }
+        focus() {}
+        async loadURL(url) {
+          const html = decodeURIComponent(url.slice(url.indexOf(",") + 1));
+          vm.runInNewContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], page);
+        }
+      }
+      const electron = {
+        BrowserWindow, ipcMain,
+        contextBridge: { exposeInMainWorld: (name, fn) => { page[name] = fn; } },
+        ipcRenderer: {
+          send: (name, ...args) => ipcMain.emit(name, { sender: win.webContents }, ...args),
+          invoke: async (name, ...args) => {
+            assert.ok(handlers.has(name), "异步验证码回调必须注册处理函数");
+            return handlers.get(name)({ sender: win.webContents }, ...args);
+          },
+        },
+      };
+      const base = path.resolve(__dirname, "../electron/backend/proxy");
+      const mod = { exports: {} };
+      const req = (name) => name === "electron" ? electron : name === "./platform/index.cjs" ? { isElectron: true } : require(name);
+      vm.runInNewContext(fs.readFileSync(path.join(base, "zcodeCapturePreload.cjs"), "utf8"), { require: req });
+      vm.runInNewContext(fs.readFileSync(path.join(base, "zcodeCapture.cjs"), "utf8"), { require: req, module: mod, __dirname: base, setTimeout, clearTimeout, console });
+      const result = mod.exports.solveCaptcha(cfg, opts);
+      await Promise.resolve();
+      return { win, sdkConfig, result, handlers, nodes, page };
+    }
+    let finish, called = 0;
+    const claimResult = { ok: true, claimed: true, credit: 300 };
+    const current = await openCaptcha({ sceneId: "test", verifyMode: "callback", region: "cn", prefix: "hk1r5l" }, { onVerify: async (param) => {
+      called++;
+      if (called === 1) {
+        assert.strictEqual(param, "bad-param");
+        return { ok: false, needCaptcha: true, message: "人机校验未通过，请重试" };
+      }
+      assert.strictEqual(param, "cap-test");
+      return new Promise((resolve) => { finish = resolve; });
+    } });
+    try {
+      assert.strictEqual(current.sdkConfig.slideStyle.width, 320, "滑块宽度应对齐官方 320");
+      assert.strictEqual(current.sdkConfig.slideStyle.height, 40, "滑块高度应对齐官方 40");
+      assert.strictEqual(current.sdkConfig.rem, 1, "窗口宽度足够时 rem 应为 1");
+      assert.strictEqual(typeof current.sdkConfig.onClose, "function", "应配置官方 onClose 回调");
+      assert.deepStrictEqual(current.page.__aliyunConfigAtLoad, { region: "cn", prefix: "hk1r5l" }, "SDK 加载前应设置 AliyunCaptchaConfig");
+      assert.deepStrictEqual(JSON.parse(JSON.stringify(await current.sdkConfig.captchaVerifyCallback("bad-param"))), { captchaResult: false, bizResult: false });
+      current.sdkConfig.onBizResultCallback(false);
+      assert.strictEqual(current.win.destroyed, false, "验证码未通过时应允许在当前窗口重试");
+      let replied = false;
+      const reply = current.sdkConfig.captchaVerifyCallback("cap-test").then((v) => { replied = true; return v; });
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.strictEqual(called, 2, "每次验证码回调都应提交领取");
+      assert.strictEqual(replied, false, "服务器未回复前不能向 SDK 报成功");
+      assert.strictEqual(current.win.destroyed, false);
+      finish(claimResult);
+      assert.deepStrictEqual(JSON.parse(JSON.stringify(await reply)), { captchaResult: true, bizResult: true });
+      assert.strictEqual(current.win.destroyed, false, "等 SDK 接收业务结果后才关窗");
+      current.sdkConfig.onBizResultCallback(true);
+      assert.deepStrictEqual((await current.result).claimResult, claimResult);
+      assert.strictEqual(current.handlers.size, 0, "关窗后清理异步处理函数");
+    } finally { current.win.destroy(); await current.result; }
+    const legacy = await openCaptcha({ sceneId: "zcode-test" });
+    try {
+      assert.strictEqual(legacy.sdkConfig.captchaVerifyCallback, undefined);
+      legacy.sdkConfig.success("zcode-param");
+      assert.strictEqual((await legacy.result).verifyParam, "zcode-param");
+    } finally { legacy.win.destroy(); await legacy.result; }
+    const auto = await openCaptcha({ sceneId: "test", verifyMode: "callback" }, { auto: true, onVerify: async () => ({ ok: false, needCaptcha: true, message: "需要滑块" }) });
+    try {
+      auto.sdkConfig.getInstance({ show() { throw new Error("回调模式不得强制显示滑块"); } });
+      assert.strictEqual(auto.nodes.get("cap-btn").clicked, 1, "应点击触发按钮让 SDK 自行决定是否弹滑块");
+      assert.strictEqual(auto.win.shown, false, "自动模式不得显示验证窗口");
+      assert.strictEqual(auto.win.options.show, false, "自动模式构造窗口时也必须隐藏");
+      const reply = await auto.sdkConfig.captchaVerifyCallback("cap-test");
+      assert.deepStrictEqual(JSON.parse(JSON.stringify(reply)), { captchaResult: false, bizResult: false });
+      auto.sdkConfig.onBizResultCallback(false);
+      const ar = await auto.result;
+      assert.strictEqual(ar.ok, false);
+      assert.strictEqual(ar.needCaptcha, true, "需要滑块时应如实返回 needCaptcha");
+      assert.strictEqual(ar.skipped, true, "自动模式应及时收口并标记跳过");
+    } finally { auto.win.destroy(); await auto.result; }
+    const autoOk = await openCaptcha({ sceneId: "test", verifyMode: "callback" }, { auto: true, onVerify: async () => ({ ok: true, claimed: true, credit: 300 }) });
+    try {
+      autoOk.sdkConfig.getInstance({ show() { throw new Error("回调模式不得强制显示滑块"); } });
+      const reply = await autoOk.sdkConfig.captchaVerifyCallback("cap-ok");
+      assert.deepStrictEqual(JSON.parse(JSON.stringify(reply)), { captchaResult: true, bizResult: true });
+      autoOk.sdkConfig.onBizResultCallback(true);
+      const okResult = await autoOk.result;
+      assert.strictEqual(okResult.ok, true);
+      assert.strictEqual(okResult.claimResult.claimed, true);
+      assert.strictEqual(autoOk.win.shown, false, "无感通过时也不能显示验证窗口");
+    } finally { autoOk.win.destroy(); await autoOk.result; }
+    const autoShow = await openCaptcha({ sceneId: "test", verifyMode: "callback" }, { auto: true, onVerify: async () => ({ ok: true }) });
+    try {
+      autoShow.sdkConfig.getInstance({ show() { throw new Error("回调模式不得强制显示滑块"); } });
+      await new Promise((resolve) => setTimeout(resolve, 1300));
+      assert.strictEqual(autoShow.win.shown, true, "自动模式无感未立即通过时应显示验证窗口等待人工");
+    } finally { autoShow.win.destroy(); await autoShow.result; }
+  });
+
+  await T("T10 ZCode success 返回验证码参数后继续完成领取", async () => {
+    const proxy = require("../electron/backend/proxy/index.cjs");
+    const calls = [];
+    const account = { id: "zcode-1", channel: "zcode" };
+    const secrets = { token: "zcode-token" };
+    const initial = { planId: "weekend", captcha: { sceneId: "zcode-scene", region: "cn" } };
+    const ad = {
+      checkin: async (acc, sec, opts) => {
+        calls.push({ acc, sec, opts });
+        return { ok: true, claimed: true };
+      },
+    };
+
+    const result = await proxy.completeCheckinCaptcha({
+      ad,
+      account,
+      secrets,
+      initial,
+      captchaResult: { ok: true, verifyParam: "zcode-param", region: "cn" },
+    });
+
+    assert.deepStrictEqual(result, { ok: true, claimed: true });
+    assert.strictEqual(calls.length, 1, "ZCode 验证成功后应继续调用一次 checkin");
+    assert.deepStrictEqual(calls[0].opts, {
+      captcha: { verifyParam: "zcode-param", region: "cn", sceneId: "zcode-scene" },
+      planId: "weekend",
+      claimToken: undefined,
+    });
   });
 
   // ===== 思考参数归一（issue #78）：上游对 GLM 系发 off 直接 400（真实流水实证）=====

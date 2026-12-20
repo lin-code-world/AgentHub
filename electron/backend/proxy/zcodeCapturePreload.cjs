@@ -18,6 +18,12 @@ contextBridge.exposeInMainWorld("__zcodeCaptchaSubmit", (param) => {
   if (param) ipcRenderer.send("zcode-captcha-submit", String(param));
 });
 
+contextBridge.exposeInMainWorld("__zcodeCaptchaVerify", (param) => ipcRenderer.invoke("zcode-captcha-verify", String(param || "")));
+
+contextBridge.exposeInMainWorld("__zcodeCaptchaBizResult", () => {
+  ipcRenderer.send("zcode-captcha-biz-result");
+});
+
 contextBridge.exposeInMainWorld("__zcodeCaptchaFail", (message) => {
   ipcRenderer.send("zcode-captcha-fail", String(message || "人机校验失败"));
 });

@@ -1904,15 +1904,16 @@ function raccoonChatHeaders(c, account, secrets, sessionId, turnId, title) {
   return h;
 }
 
-/** 浏览器域请求头（积分/配额/账号类）：渲染层 fetchWithAuth 形态（X-Client-* 大写、不带架构、版本带 v） */
+/** 浏览器域请求头（积分/配额/账号类）：对齐官方桌面端 fetchWithAuth（X-Client-* 大写、不带架构、版本 1.3.6） */
 function raccoonWebHeaders(c, account, secrets) {
   const idn = raccoonIdentity(account);
   const h = {
     "content-type": "application/json",
     accept: "application/json",
     authorization: `Bearer ${secrets.token}`,
+    "X-Client-Name": c.clientName || "raccoon-work",
     "X-Client-Platform": idn.platformNoArch,
-    "X-Client-Version": c.webClientVersion || "v1.0.35",
+    "X-Client-Version": c.webClientVersion || "1.3.6",
     "X-Client-Device-ID": idn.deviceId,
   };
   if (idn.officeIdentity && idn.officeIdentity !== "personal") h["X-Org-Code"] = idn.officeIdentity;
@@ -1928,7 +1929,7 @@ function raccoonRefreshHeaders(c, account) {
     "content-type": "application/json",
     accept: "application/json",
     "X-Client-Platform": idn.platformNoArch,
-    "X-Client-Version": c.webClientVersion || "v1.0.35",
+    "X-Client-Version": c.webClientVersion || "1.3.6",
     "X-Client-Device-ID": idn.deviceId,
   };
   if (idn.officeIdentity && idn.officeIdentity !== "personal") h["X-Org-Code"] = idn.officeIdentity;
@@ -2208,41 +2209,136 @@ const raccoon = {
     return { credits, raw: d };
   },
 
-  /** 签到状态：小浣熊无独立"签到状态"接口，每日积分随登录自动发放，标 unavailable 说明查询不适用 */
+  /** 签到状态：读 setting_info.daily_point_claim —— claimable=今日可领未领，claimed=今日已领。
+   *  （2026-12 改版：旧 desktop/v1/login/points/grant 恒回 granted:false，不再是有效签到通道） */
   async checkinStatus(account, secrets) {
     try {
-      const r = await this.queryCredits(account, secrets);
-      if (r.authError) return { ok: false, message: "凭证失效，请重新登录" };
-      return { ok: true, unavailable: true, checkedIn: false, credits: r.credits, message: `小浣熊无独立签到查询，每日登录自动发放（当前积分 ${r.credits}）` };
+      const c = this.cfg();
+      const headers = raccoonWebHeaders(c, account, secrets);
+      const si = await httpJson(c.settingUrl, { method: "GET", headers }).catch((e) => ({ ok: false, status: 0, data: null, message: String((e && e.message) || e) }));
+      if (si.status === 401) return { ok: false, message: "凭证失效，请重新登录" };
+      const code = Number((si.data && si.data.code) ?? (si.ok ? 0 : -1));
+      if (!si.ok || !si.data || (code !== 0 && code !== 200)) {
+        return { ok: false, message: (si.data && si.data.message) || si.message || `签到状态查询失败 HTTP ${si.status}` };
+      }
+      const d = si.data.data || si.data;
+      const claim = (d && d.daily_point_claim) || {};
+      const credits = Number(d && d.available_points) || 0;
+      if (claim.enabled === true && claim.status === "claimable") {
+        return { ok: true, checkedIn: false, credits, message: `小浣熊今日每日积分可领取（+${Number(claim.points) || 300}）` };
+      }
+      if (claim.status === "claimed") return { ok: true, checkedIn: true, credits, message: "小浣熊今日每日积分已领取" };
+      return { ok: true, unavailable: true, checkedIn: false, credits, message: `小浣熊每日积分领取当前不可用（${claim.status || "未开放"}）` };
     } catch (e) {
       return { ok: false, message: String((e && e.message) || e) };
     }
   },
 
-  /** 每日积分 = 两步懒结算：先 GET setting_info「激活」当日 Web 会话，再 POST grant 领取。
+  /** 每日积分领取（2026-12 官方改版后走新两步接口；旧 desktop/v1/login/points/grant
+   *  实测恒回 granted:false 且积分不涨，已弃用）。
    *
-   *  实测（2026-10-07 00:11，双账号、客户端未启动）：跳过第 1 步时 grant 恒返回
-   *  granted:false 且积分明细（/points/v1/bills）当日无 daily_grant 单据——即服务端
-   *  并未发放；补上 setting_info 后 grant 立即 granted:true，单据 created_at=调用时刻、
-   *  grant_at=当日 00:00（账期归属）、expire_at=+7 天。
+   *  官方客户端 app.asar（1.3.5）逆向：
+   *    ① GET setting_info 读 data.daily_point_claim：enabled===true 且 status==="claimable" 才可领，
+   *       status==="claimed" 即今日已领（幂等成功）。
+   *    ② POST /points/v2/daily-claim/prepare {} → data.claim_token（含当日 points）。
+   *    ③ 阿里云人机校验（popup 滑块，SceneId=1pkmy0x3 / prefix=hk1r5l / region=cn）：
+   *       captchaVerifyCallback 第一参数（JSON 串 {sceneId,certifyId,deviceToken,...}）即 captcha_param。
+   *    ④ POST /points/v2/daily-claim {claim_token, captcha_param} → data.status==="claimed" 才算成功。
    *
-   *  官方规则页写的「00:00 自动发放、无需登录触发」指 grant_at 的账期归属；实际入库
-   *  是懒结算——要等当天首次 Web 会话活动（setting_info 正是客户端启动时的必调项）。
-   *  granted=false 语义 = 当日已发放（幂等），非失败。 */
-  async checkin(account, secrets) {
+   *  验证码二段流（与 zcode 领取同款）：未带 opts.captcha 且可领 → 返回 {needCaptcha:true, captcha}，
+   *  由编排层（index.cjs checkinBatch）手动签到时弹窗过码后带 verifyParam 重调；自动签到不弹窗，
+   *  如实标「需人工过码」。 */
+  async checkin(account, secrets, opts) {
     const c = this.cfg();
     const headers = raccoonWebHeaders(c, account, secrets);
-    // 第 1 步：setting_info 激活当日 Web 会话（懒结算前置；失败不阻断，由 grant 自行暴露）
-    await httpJson(c.settingUrl, { method: "GET", headers }).catch(() => null);
-    // 第 2 步：领取
-    const r = await httpJson(c.grantUrl, { method: "POST", headers, body: "{}" }).catch((e) => ({ ok: false, status: 0, data: null, message: String((e && e.message) || e) }));
-    if (r.status === 401) return { ok: false, message: "凭证失效，请重新登录" };
-    const code = Number((r.data && r.data.code) ?? (r.ok ? 0 : -1));
-    if (!r.ok || !r.data || (code !== 0 && code !== 200)) {
-      return { ok: false, message: (r.data && r.data.message) || r.message || `签到失败 HTTP ${r.status}` };
+    const failOf = (body, httpStatus, fallbackMsg) => {
+      const errCode = Number(body && body.code);
+      const msg = String((body && (body.details || body.message)) || fallbackMsg || `签到失败 HTTP ${httpStatus}`);
+      if (errCode === 1000204) return { ok: true, already: true, message: "今日已领取过" };
+      if (errCode === 1000201 || errCode === 1000202) {
+        return { ok: false, needCaptcha: true, message: "人机校验未通过，请重试" };
+      }
+      if (errCode === 1000205) return { ok: false, message: `积分领取处理中，请稍后重试（${msg}）` };
+      if (errCode === 1000208) return { ok: false, message: `操作过于频繁，请稍后重试（${msg}）` };
+      if (errCode === 1000203 || errCode === 1000207) return { ok: false, message: `领取凭证已失效，请重试（${msg}）` };
+      return { ok: false, message: msg };
+    };
+
+    // ① 当日资格
+    const si = await httpJson(c.settingUrl, { method: "GET", headers }).catch((e) => ({ ok: false, status: 0, data: null, message: String((e && e.message) || e) }));
+    if (si.status === 401) return { ok: false, message: "凭证失效，请重新登录" };
+    const siCode = Number((si.data && si.data.code) ?? (si.ok ? 0 : -1));
+    if (!si.ok || !si.data || (siCode !== 0 && siCode !== 200)) {
+      return { ok: false, message: (si.data && si.data.message) || si.message || `签到失败 HTTP ${si.status}` };
     }
-    const granted = !!(r.data.data && r.data.data.granted);
-    return { ok: true, already: !granted, claimed: granted, message: granted ? "已领取每日积分" : "今日已领取过" };
+    const siData = si.data.data || si.data;
+    const claim = (siData && siData.daily_point_claim) || null;
+    if (!claim || claim.enabled !== true) {
+      return { ok: true, unavailable: true, message: "小浣熊每日积分领取当前未开放" };
+    }
+    if (claim.status !== "claimable") {
+      if (claim.status === "claimed") return { ok: true, already: true, message: "今日已领取过" };
+      return { ok: true, unavailable: true, message: `小浣熊每日积分领取当前不可用（${claim.status || "未开放"}）` };
+    }
+
+    // ② 可领：先过人机校验（拿 captcha_param）。官方客户端顺序：先 prepare 拿 claim_token，
+    // 再弹验证码，最后 claim（凭证与验证参数先后关系与官方保持一致）
+    const verifyParam = opts && opts.captcha && opts.captcha.verifyParam ? String(opts.captcha.verifyParam) : "";
+    if (!verifyParam) {
+      const prep0 = await httpJson(c.dailyClaimPrepareUrl, { method: "POST", headers, body: "{}" }).catch((e) => ({ ok: false, status: 0, data: null, message: String((e && e.message) || e) }));
+      if (prep0.status === 401) return { ok: false, message: "凭证失效，请重新登录" };
+      const prep0Code = Number((prep0.data && prep0.data.code) ?? (prep0.ok ? 0 : -1));
+      if (!prep0.ok || !prep0.data || (prep0Code !== 0 && prep0Code !== 200)) {
+        return failOf(prep0.data, prep0.status, prep0.message);
+      }
+      const p0 = prep0.data.data || prep0.data;
+      if (!p0 || !p0.claim_token) return { ok: false, message: "领取准备失败：上游未返回 claim_token" };
+      return {
+        ok: false,
+        needCaptcha: true,
+        points: Number(claim.points) || 300,
+        claimToken: String(p0.claim_token),
+        captcha: {
+          sceneId: String(c.captchaSceneId || "1pkmy0x3"),
+          prefix: String(c.captchaPrefix || "hk1r5l"),
+          region: String(c.captchaRegion || "cn"),
+          verifyMode: "callback",
+        },
+        message: "领取每日积分需要完成一次人机校验（滑块），请在弹出的验证窗口中完成",
+      };
+    }
+
+    // ③ prepare（第二次调用优先复用首次已备好的 claim_token，没有则重新准备）
+    let claimToken = opts && opts.claimToken ? String(opts.claimToken) : "";
+    if (!claimToken) {
+      const prep = await httpJson(c.dailyClaimPrepareUrl, { method: "POST", headers, body: "{}" }).catch((e) => ({ ok: false, status: 0, data: null, message: String((e && e.message) || e) }));
+      if (prep.status === 401) return { ok: false, message: "凭证失效，请重新登录" };
+      const prepCode = Number((prep.data && prep.data.code) ?? (prep.ok ? 0 : -1));
+      if (!prep.ok || !prep.data || (prepCode !== 0 && prepCode !== 200)) {
+        return failOf(prep.data, prep.status, prep.message);
+      }
+      const pdata = prep.data.data || prep.data;
+      if (!pdata || !pdata.claim_token) return { ok: false, message: "领取准备失败：上游未返回 claim_token" };
+      claimToken = String(pdata.claim_token);
+    }
+
+    // ④ claim：带 claim_token + captcha_param
+    const cl = await httpJson(c.dailyClaimUrl, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ claim_token: claimToken, captcha_param: verifyParam }),
+    }).catch((e) => ({ ok: false, status: 0, data: null, message: String((e && e.message) || e) }));
+    if (cl.status === 401) return { ok: false, message: "凭证失效，请重新登录" };
+    const clCode = Number((cl.data && cl.data.code) ?? (cl.ok ? 0 : -1));
+    if (!cl.ok || !cl.data || (clCode !== 0 && clCode !== 200)) {
+      return failOf(cl.data, cl.status, cl.message);
+    }
+    const cd = cl.data.data || cl.data || {};
+    const grantedPoints = Number(cd.granted_points) || 0;
+    if (cd.status !== "claimed") {
+      return { ok: false, message: `每日积分领取未确认（上游状态 ${cd.status || "unknown"}）` };
+    }
+    return { ok: true, claimed: true, credit: grantedPoints, message: `已领取每日积分（+${grantedPoints}）` };
   },
 
   /**

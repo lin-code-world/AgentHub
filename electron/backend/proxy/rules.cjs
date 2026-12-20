@@ -179,15 +179,24 @@ const DEFAULTS = {
       settingUrl: "https://xiaohuanxiong.com/api/web/office/v3/setting_info",
       userInfoUrl: "https://xiaohuanxiong.com/api/web/auth/v1/user_info",
       grantUrl: "https://xiaohuanxiong.com/api/web/desktop/v1/login/points/grant",
+      // 每日积分领取（2026-12 起官方客户端换新流程，旧 desktop/v1/login/points/grant 恒回 granted:false）：
+      // 先 POST dailyClaimPrepareUrl 拿 claim_token（含当日 points），过阿里云人机校验拿 captcha_param 后
+      // POST dailyClaimUrl 领取；资格看 setting_info.daily_point_claim（status=claimable 才是可领）。
+      dailyClaimPrepareUrl: "https://xiaohuanxiong.com/api/web/points/v2/daily-claim/prepare",
+      dailyClaimUrl: "https://xiaohuanxiong.com/api/web/points/v2/daily-claim",
+      // 阿里云人机校验场景（与官方客户端 daily-claim 弹窗同款：SceneId=1pkmy0x3, prefix=hk1r5l, mode=popup）
+      captchaSceneId: "1pkmy0x3",
+      captchaPrefix: "hk1r5l",
+      captchaRegion: "cn",
       // 首次手机端登录奖励端点（一次性新手福利，与 desktop 端点互不共享额度、各领一次；
       // 身份头报 app-android，同一把 Bearer token——从官方安卓包逆向实测）
       mobileGrantUrl: "https://xiaohuanxiong.com/api/web/mobile/v1/login/points/grant",
       refreshUrl: "https://xiaohuanxiong.com/api/web/auth/v1/refresh",
       // x-client-* 六头取值（box-agent 链路 platform 带架构 `desktop-windows-x64`；
       // 浏览器/受信域 platform 不带架构，见 adapters.cjs raccoonIdentity/raccoonWebHeaders）
-      clientName: "raccoon-ai",
-      clientVersion: "1.0.35",
-      webClientVersion: "v1.0.35",
+      clientName: "raccoon-work",
+      clientVersion: "1.3.6",
+      webClientVersion: "1.3.6",
       clientChannel: "official",
     },
     // ===== LobsterAI（网易有道龙虾）=====
