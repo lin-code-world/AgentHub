@@ -27,6 +27,17 @@
 // 保守取整；提前重换的成本只是一次 GET，别把边缘过期漏给请求）
 const TOKEN_REFRESH_MARGIN_MS = 10 * 60 * 1000;
 
+// console 域接口（签到 / 查余额 / 换通行证）统一的客户端版本声明头。2026-12-20 实测：
+// 缺 dumate-version 时 POST loginBonus 回 410105「您当前版本无法参加此活动，请更新成最新版本」，
+// 补上 1.0.103 即通（UA 保持导出包里的旧版本也不拦；上游只看这个头）。
+// 与导出包里的 clientVersion（旧版 UA 用）分开，上游再抬门槛时改 rules.cjs 的 consoleVersion。
+const DEFAULT_CONSOLE_VERSION = "1.0.103";
+
+/** 取 console 域请求的 dumate-version 值：rules.cjs 的 dumate.consoleVersion 优先，缺省用内置值 */
+function consoleVersion(cfgFn) {
+  return String((cfgFn && cfgFn() && cfgFn().consoleVersion) || DEFAULT_CONSOLE_VERSION);
+}
+
 // 进程内通行证缓存：uid → { token, expiresAt }。重启即丢，重换成本低（一次 GET），
 // 不落库 —— 通行证不是账号凭据，cookies 才是
 const tokenCache = new Map();
@@ -84,7 +95,7 @@ async function fetchAccessToken(env, cfg, httpJson) {
   const url = String((cfg() && cfg().tokenUrl) || "https://console.bce.baidu.com/api/dumate/app/token/get");
   const r = await httpJson(url, {
     method: "GET",
-    headers: { Cookie: cookieHeader, "User-Agent": ua, Accept: "application/json" },
+    headers: { Cookie: cookieHeader, "User-Agent": ua, "dumate-version": consoleVersion(cfg), Accept: "application/json" },
   });
   const payload = r && r.data;
   if (r.status !== 200 || !payload || payload.code !== 0 || !payload.result || !payload.result.token) {
@@ -135,4 +146,4 @@ function upstreamHeaders(env, accessToken, cfgOverride) {
   return headers;
 }
 
-module.exports = { parseEnv, buildCookieHeader, buildCsrfToken, isEnterprise, fetchAccessToken, getAccessToken, dropAccessToken, upstreamHeaders, TOKEN_REFRESH_MARGIN_MS };
+module.exports = { parseEnv, buildCookieHeader, buildCsrfToken, isEnterprise, fetchAccessToken, getAccessToken, dropAccessToken, upstreamHeaders, consoleVersion, DEFAULT_CONSOLE_VERSION, TOKEN_REFRESH_MARGIN_MS };

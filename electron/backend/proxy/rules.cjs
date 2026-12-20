@@ -549,12 +549,15 @@ const DEFAULTS = {
     // 云端只有对话 / 目录 / 换证三个端点；凭据只能由 tools/dumate-export 导出后导入
     // （凭据 = 客户端 auth.json 解出的登录 cookies + 设备 ID，见 dumate/credentials.cjs 注释块）。
     // clientVersion 是 UA 里 DumateApp/x.y.z 的兜底值（导出包里带了实测值，缺失时用这段）。
+    // consoleVersion 是 console 域请求头 dumate-version 的值（上游签到活动按它判客户端版本，
+    // 2026-12-20 实测 1.0.103 可领、缺头或旧版被 410105 拒绝；上游抬门槛时改这里）。
     dumate: {
       chatUrl: "https://dumate-svc.baidu.com/gateway/apis/v1/chat/completions",
       modelsUrl: "https://dumate-svc.baidu.com/gateway/apis/v1/models",
       tokenUrl: "https://console.bce.baidu.com/api/dumate/app/token/get",
       requestSource: "qianfan-desk",
       clientVersion: "1.0.92",
+      consoleVersion: "1.0.103",
     },
   },
 };

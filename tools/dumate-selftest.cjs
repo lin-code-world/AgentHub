@@ -217,6 +217,7 @@ const VALID_COOKIES = [
       ok(String(capturedUrl).includes("/api/dumate/points/quota_overview"), "请求走 quota_overview 接口");
       ok(String(capturedUrl).includes("timezone=") && String(capturedUrl).includes("ignoreLoginBonus=true"), "请求带时区与 ignoreLoginBonus");
       ok(capturedHeaders && capturedHeaders.Cookie && capturedHeaders.Cookie.startsWith("BAIDUID=abc"), "鉴权用 cookies（console 域）");
+      eq(capturedHeaders["dumate-version"], "1.0.103", "quota_overview 带 dumate-version 头（上游版本门槛）");
 
       // cookies 失效（登录页 HTML）→ authError
       const ad2 = make(async () => ({ status: 200, ok: true, data: null, text: "<html>百度智能云-登录</html>" }));
@@ -275,6 +276,18 @@ const VALID_COOKIES = [
       ok(String(captured.url).endsWith("/api/dumate/points/loginBonus"), "checkin 走 loginBonus 接口");
       eq(captured.method, "POST", "checkin 是 POST");
       eq(captured.headers.csrftoken, "csrf-value", "checkin 带 csrftoken 头（bce-user-info 去引号）");
+      // 2026-12-20 上游签到活动加版本门槛：缺 dumate-version 回 410105「您当前版本无法参加此活动」，补 1.0.103 即通
+      eq(captured.headers["dumate-version"], "1.0.103", "checkin 带 dumate-version 头（上游版本门槛）");
+      eq(
+        credentials.consoleVersion(() => ({ consoleVersion: "9.9.9" })),
+        "9.9.9",
+        "consoleVersion 配置可覆盖"
+      );
+      eq(
+        credentials.consoleVersion(() => ({})),
+        "1.0.103",
+        "consoleVersion 缺省回内置值"
+      );
       // 重复领取（result:false）也不算错误
       const adFalse = make(async () => ({ status: 200, ok: true, data: { code: 0, success: true, result: false }, text: "{}" }));
       const rFalse = await adFalse.checkin({ uid: "u" }, { token: JSON.stringify(env) });

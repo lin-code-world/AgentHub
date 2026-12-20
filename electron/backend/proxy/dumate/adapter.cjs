@@ -257,7 +257,7 @@ function makeDumate(deps) {
       try {
         r = await httpJson(url, {
           method: "GET",
-          headers: { Cookie: cookieHeader, "User-Agent": `DumateApp/${String(env.clientVersion || cfg().clientVersion || "1.0.92")}`, Accept: "application/json" },
+          headers: { Cookie: cookieHeader, "User-Agent": `DumateApp/${String(env.clientVersion || cfg().clientVersion || "1.0.92")}`, "dumate-version": credentials.consoleVersion(cfg), Accept: "application/json" },
         });
       } catch (e) {
         return { error: String((e && e.message) || e) };
@@ -330,6 +330,8 @@ function makeDumate(deps) {
             ...(csrf ? { csrftoken: csrf } : {}),
             "Content-Type": "application/json",
             "User-Agent": `DumateApp/${String(env.clientVersion || cfg().clientVersion || "1.0.92")}`,
+            // 上游签到活动按 dumate-version 判客户端版本：缺头回 410105「您当前版本无法参加此活动」
+            "dumate-version": credentials.consoleVersion(cfg),
             Accept: "application/json",
           },
           body: "{}",
