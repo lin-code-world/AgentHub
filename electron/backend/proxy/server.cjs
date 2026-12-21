@@ -335,13 +335,79 @@ function normalizeModelOrder(value) {
   return value ? [value] : [];
 }
 
-/** 用户自定义顺序：可用性第一 → 用户位次 → 原比较器。
+// ===== 「即将到期积分优先 + 渠道轮转」（渠道路由的通用能力）=====
+// 产品语义：同一模型有多个渠道时，先消耗「即将到期」的积分，避免过期浪费；某个渠道的即将
+// 到期积分用完后轮到下一个渠道（它没有「即将到期」概念时就把它的积分用掉），所有渠道轮过
+// 一遍再回到第一个渠道花剩余积分。判定依据是「积分包的到期时间」；网关只决定走哪个渠道/
+// 账号，不参与上游扣哪个包。
+//
+// 档位（越小越优先）：
+//   0 = 当前有即将到期积分（排最前，组内按用户位次）
+//   1 = 从未有过即将到期积分（普通渠道）
+//   2 = 曾经有过、现在没了（刚被消耗完 → 排到「从未有过」的渠道后面，实现「轮到下一个」）
+// 「曾经有过」只放内存，程序重启后从档位 1 重新开始（重启属罕见场景，不影响主流程）。
+const everExpiringChannels = new Set();
+
+/** 渠道当前「即将到期」的积分量：可用账号里，到期时间落在预警窗口内且仍有剩余的积分之和。
+ *  - 包级优先（workbuddy 等拆包渠道能精确到包）；
+ *  - 无包渠道（raccoon 等上游不拆包）退回账号级 expiresAt 判断，有则计账号余额；
+ *  - pkgs 由调用方一次查全库传入（Map<accountId, packages[]>），避免每个渠道重复查库。 */
+function expiringCreditsOf(channel, pkgs) {
+  const now = Date.now();
+  let soonMs = 86400000;
+  try {
+    soonMs = pool.expiringSoonMs();
+  } catch {
+    /* 取不到就用默认 1 天 */
+  }
+  const accounts = pool.poolAccounts(channel).filter((a) => a.status === "online" && a.hasToken && !(a.creditsAt > 0 && Number(a.credits) === 0 && !pool.zeroBalanceUsable(channel)) && !(Number(a.expiresAt) > 0 && Number(a.expiresAt) <= now));
+  if (!accounts.length) return 0;
+  const byAccount = pkgs instanceof Map ? pkgs : null;
+  let sum = 0;
+  for (const a of accounts) {
+    const list = byAccount ? byAccount.get(a.id) : null;
+    if (Array.isArray(list) && list.length) {
+      for (const p of list) {
+        const end = Number(p.expiresAt) || 0;
+        if (!(end > now && end - now < soonMs)) continue;
+        const remain = Number(p.remaining);
+        if (remain > 0) sum += remain;
+      }
+      continue;
+    }
+    // 上游不拆包的渠道：账号级到期时间就是它的「最近到期」
+    const end = Number(a.expiresAt) || 0;
+    const credits = Number(a.credits);
+    if (end > now && end - now < soonMs && credits > 0) sum += credits;
+  }
+  return sum;
+}
+
+/** 渠道「即将到期」档位（越小越优先），见上方注释。 */
+function expiringTierOf(channel, pkgs) {
+  const key = String(channel);
+  let credits = 0;
+  try {
+    credits = expiringCreditsOf(key, pkgs);
+  } catch {
+    credits = 0;
+  }
+  if (credits > 0) {
+    everExpiringChannels.add(key);
+    return 0;
+  }
+  return everExpiringChannels.has(key) ? 2 : 1;
+}
+
+/** 用户自定义顺序：可用性第一 → 即将到期档位 → 用户位次 → 原比较器。
  *  位次：排过的 0..n-1，没排到的一律 n（软兜底排后面、仍参与路由）。
  *  override 为空时直接返回 baseCmp（零行为变化）。
  *  usableOf 缺省 = 全可用；按渠道记忆化——比较器会被调用 O(N log N) 次，
  *  每次去查库（poolAccounts 还可能顺手写库）不可接受（与 cmpByOrder 现有 memo 同一理由）。
- *  可用性必须排在位次之前：否则熔断/空池渠道会因为排第一而占掉故障转移预算（issue #86）。 */
-function rankChannelsByOverride(override, baseCmp, usableOf) {
+ *  可用性必须排在位次之前：否则熔断/空池渠道会因为排第一而占掉故障转移预算（issue #86）。
+ *  tierOf（可选）：渠道「即将到期」档位，见 expiringTierOf；排在用户位次之前，
+ *  使「刚被消耗完即将到期积分」的渠道轮到下一位。 */
+function rankChannelsByOverride(override, baseCmp, usableOf, tierOf) {
   const list = Array.isArray(override) ? override : [];
   if (!list.length) return baseCmp;
   const pos = new Map(list.map((ch, i) => [String(ch), i]));
@@ -352,10 +418,20 @@ function rankChannelsByOverride(override, baseCmp, usableOf) {
     if (!memo.has(k)) memo.set(k, typeof usableOf === "function" ? !!usableOf(k) : true);
     return memo.get(k);
   };
+  const tierMemo = new Map();
+  const tier = (ch) => {
+    const k = String(ch);
+    if (typeof tierOf !== "function") return 0;
+    if (!tierMemo.has(k)) tierMemo.set(k, tierOf(k));
+    return tierMemo.get(k);
+  };
   return (a, b) => {
     const ua = usable(a);
     const ub = usable(b);
     if (ua !== ub) return ua ? -1 : 1;
+    const ta = tier(a);
+    const tb = tier(b);
+    if (ta !== tb) return ta - tb;
     return rankOf(a) - rankOf(b) || baseCmp(a, b);
   };
 }
@@ -390,7 +466,19 @@ function cmpByOrder(order, groups, usableTable, override, usableOf) {
       return costFirstScore(b) - costFirstScore(a);
     };
   }
-  return rankChannelsByOverride(override, base, usableOf);
+  // 「即将到期」档位：只对用户排过顺序的模型生效（与 override 的语义一致）。
+  // 包明细一次查全库，避免比较器里逐渠道查；读不到就全按档位 1（不干预）。
+  let tierOf;
+  if (Array.isArray(override) && override.length) {
+    let pkgs = null;
+    try {
+      pkgs = store.listAllCreditPackages();
+    } catch {
+      /* 包明细读不到：全按档位 1 */
+    }
+    tierOf = (ch) => expiringTierOf(ch, pkgs);
+  }
+  return rankChannelsByOverride(override, base, usableOf, tierOf);
 }
 
 /** 生效档：per-key 覆盖 → 全局默认（缺省 score = 现状） */
@@ -2081,8 +2169,8 @@ module.exports = { start, stop, stopAsync, drainAndStop, status, channelHealthSn
   resolveChannel, mappedTargetDisabledMessage, mappedTargetDisabledReply, unknownModelReply, resolveCustomParams, clampReasoningEffort,
   // 成本感知路由纯函数（tools/proxy-cost-route-selftest.cjs / proxy-empty-pool-route-selftest.cjs 行为断言用）
   channelScore, costFirstScore, tierGroups, cmpByOrder, routeOrderOf, pickByOrder, routeUsable,
-  // 模型渠道自定义顺序（tools/proxy-model-order-selftest.cjs 行为断言用）
-  normalizeModelOrder, rankChannelsByOverride,
+  // 模型渠道自定义顺序 + 即将到期优先（tools/proxy-model-order-selftest.cjs / proxy-expiring-priority-selftest.cjs 行为断言用）
+  normalizeModelOrder, rankChannelsByOverride, expiringCreditsOf, expiringTierOf, everExpiringChannels,
   // 故障转移规模纯函数（tools/proxy-failover-selftest.cjs 边界断言用）
   normalizeChannelFailoverMax, perModelUpstreamBudget,
   // 渠道错误 kind 归一化（tools/proxy-routing-guard-selftest.cjs 断言用）

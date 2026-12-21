@@ -191,6 +191,9 @@ const DEFAULTS = {
       defaultModel: "raccoon-chat-ml-5-5",
       // 积分/配额/账号域（渲染层 fetchWithAuth，统一 {code,data} 信封）
       balanceUrl: "https://xiaohuanxiong.com/api/web/points/v1/balance",
+      // 积分流水（收入账单）：每笔带 grant_at / expire_at，用于算「即将过期的积分」
+      // （2026-12-21 用本地客户端登录态实测：接口与字段均未变，每笔 daily_grant 有效期 7 天）
+      billsUrl: "https://xiaohuanxiong.com/api/web/points/v2/bills",
       settingUrl: "https://xiaohuanxiong.com/api/web/office/v3/setting_info",
       userInfoUrl: "https://xiaohuanxiong.com/api/web/auth/v1/user_info",
       grantUrl: "https://xiaohuanxiong.com/api/web/desktop/v1/login/points/grant",

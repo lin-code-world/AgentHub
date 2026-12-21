@@ -2324,6 +2324,101 @@ function raccoonRefreshFailHint(rejectCode) {
   return why + "；若刚在小浣熊客户端点过「退出登录」，服务端凭据会被吊销，号池内该账号需重新导入或登录";
 }
 
+/** 收入账单 → 按「先到期先扣」分摊后的积分包（参照 magpie 的 raccoon 插件；
+ *  2026-12-21 用本地客户端登录态实测：/points/v2/bills?type=income 仍返回 expire_at，
+ *  每笔 daily_grant 有效期 7 天，daily_points 是每日池余额）。
+ *  - daily 部分用 daily_points 分摊到 daily_grant；非 daily 部分用「余额 - daily_points」
+ *    分摊到 reward_grant 等；余额留在最晚到期的几笔里（先到期先扣）。
+ *  - 分摊不足（账单读不全 / 有已过期余额没被扣掉）时，把差额补到最晚到期的包上，
+ *    保证 Σ remaining = 余额，不会把号误判成余额不足。
+ *  返回 null 表示账单不足以为凭（调用方退回账号级余额）。 */
+function raccoonCreditPackages(balance, bills) {
+  const now = Date.now();
+  const avail = Math.floor(Number(balance && balance.available_points) || 0);
+  if (avail <= 0) return null;
+  const daily = Number(balance && balance.daily_points);
+  const dailyKnown = Number.isFinite(daily) && daily >= 0;
+  const live = [];
+  for (const item of Array.isArray(bills) ? bills : []) {
+    const pts = Math.floor(Number(item && item.points) || 0);
+    if (pts <= 0) continue;
+    const rawExp = item && item.expire_at ? Date.parse(item.expire_at) : 0;
+    const exp = Number.isFinite(rawExp) && rawExp > 0 ? rawExp : 0;
+    if (exp > 0 && exp <= now) continue; // 已过期
+    live.push({
+      code: String((item && (item.bill_id || item.biz_id)) || `bill${live.length}`).slice(0, 128),
+      name: String((item && item.event_name) || "积分发放").slice(0, 128),
+      total: pts,
+      expiresAt: exp,
+      sortExp: exp > 0 ? exp : Number.MAX_SAFE_INTEGER,
+      daily: String((item && item.biz_type) || "") === "daily_grant",
+    });
+  }
+  if (!live.length) return null;
+  const heldBy = (grants, budget) => {
+    let left = Math.max(0, Math.floor(Number(budget) || 0));
+    return grants
+      .slice()
+      .sort((a, b) => b.sortExp - a.sortExp)
+      .map((g) => {
+        const held = Math.min(g.total, left);
+        left -= held;
+        return { ...g, held };
+      });
+  };
+  const held = dailyKnown
+    ? [
+        ...heldBy(
+          live.filter((g) => g.daily),
+          daily
+        ),
+        ...heldBy(
+          live.filter((g) => !g.daily),
+          Math.max(0, avail - daily)
+        ),
+      ]
+    : heldBy(live, avail);
+  const sum = held.reduce((s, g) => s + g.held, 0);
+  if (sum > 0 && sum < avail) {
+    let target = held[0];
+    for (const g of held) if (g.sortExp > target.sortExp) target = g;
+    target.held += avail - sum;
+  }
+  const packages = held.map((g) => ({
+    code: g.code,
+    name: g.name,
+    total: g.total,
+    used: g.total - g.held,
+    remaining: g.held,
+    expiresAt: g.expiresAt,
+  }));
+  const withRemain = packages.filter((p) => p.remaining > 0 && p.expiresAt > 0);
+  const expiresAt = withRemain.length ? Math.min(...withRemain.map((p) => p.expiresAt)) : 0;
+  return { packages, expiresAt };
+}
+
+/** 分页读收入账单（/points/v2/bills?type=income），最多 5 页 × 100 条。 */
+async function fetchRaccoonBills(c, headers) {
+  const items = [];
+  const cursors = new Set();
+  let cursor = "";
+  for (let page = 0; page < 5; page++) {
+    const q = new URLSearchParams({ type: "income", "paging.limit": "100" });
+    if (cursor) q.set("cursor", cursor);
+    const r = await httpJson(`${c.billsUrl}?${q}`, { method: "GET", headers }).catch(() => null);
+    if (!r || !r.ok || !r.data) break;
+    const d = r.data.data || r.data;
+    const list = Array.isArray(d.items) ? d.items : [];
+    items.push(...list);
+    const next = d.next_cursor ?? (d.paging && d.paging.next_cursor);
+    const nextCursor = next == null ? "" : String(next);
+    if (!nextCursor || list.length === 0 || cursors.has(nextCursor)) break;
+    cursors.add(nextCursor);
+    cursor = nextCursor;
+  }
+  return items;
+}
+
 const raccoon = {
   id: "raccoon",
 
@@ -2513,6 +2608,17 @@ const raccoon = {
     }
     const d = r.data.data || r.data;
     const credits = Number(d.available_points ?? d.availablePoints) || 0;
+    // 收入账单 → 积分包（「即将到期优先」用）。账单读不到就退回账号级余额，
+    // 不影响号本身可用（原来只有 credits 时号池照常工作）。
+    try {
+      const bills = await fetchRaccoonBills(c, headers);
+      const shaped = raccoonCreditPackages(d, bills);
+      if (shaped && shaped.packages.length) {
+        return { credits, expiresAt: shaped.expiresAt, packages: shaped.packages, raw: d };
+      }
+    } catch {
+      /* 账单读不到：只回余额 */
+    }
     return { credits, raw: d };
   },
 
@@ -5623,8 +5729,9 @@ module.exports = { get, ADAPTERS, channelModelIds, channelRateFlags, reverseAlia
   sniffImages, mergeCapabilities,
   // 供自测校验模型上限归一化（缺失/非法 → 0）
   tokenLimit,
-  // 供自测校验「逐包积分」的三条映射（到期日历的数据源）：都是纯函数，喂合成样本即可，不出网
-  traeCredits, zcodeCreditPackages, lobsterCreditPackages, parseWbResource,
+  // 供自测校验「逐包积分」的映射（到期日历的数据源）：都是纯函数，喂合成样本即可，不出网。
+  // raccoon 的是「收入账单 → 先到期先扣分摊」（2026-12-21 参照 magpie 实现，真实数据实测过）
+  traeCredits, zcodeCreditPackages, lobsterCreditPackages, parseWbResource, raccoonCreditPackages,
   // 供自测校验 ZCode 业务码 → HTTP 语义的映射：3012 风控必须与 401 凭证失效分开
   zcodeMapBizError,
   // 供自测校验「首个 SSE 事件必须解除首字节预算」（issue #107：漏解除 → 长回答被 30s 掐断）：
