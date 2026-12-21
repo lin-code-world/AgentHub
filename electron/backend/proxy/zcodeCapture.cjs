@@ -233,7 +233,9 @@ async function autoDragSlider(wc) {
             refresh: vis(r),
             sx: a.x + a.width / 2, sy: a.y + a.height / 2,
             sxNow: a.x, trackX: b.x,
-            ex: b.x + b.width + 8, vw: window.innerWidth
+            /* 鼠标终点 = 滑块中心对齐轨道右缘（b.x + b.width - 滑块半宽）；写 b.x + b.width + 8 会多拖出
+              约 28px（超出轨道右缘），阿里云会判定拖动无效并把滑块弹回起点 */
+            ex: b.x + b.width - a.width / 2, vw: window.innerWidth
           };
         })()`,
         true
@@ -267,59 +269,65 @@ async function autoDragSlider(wc) {
   let st = null;
   for (let i = 0; i < 100; i++) {
     st = await readState();
-    if (!st || st.inside) return; // 已通过 → 交给回调收口
+    if (!st || st.inside) return true; // 已通过 → 交给回调收口
     if (st.slider) break;
     await sleep(150);
   }
   if (!st || !st.slider) {
     log("未找到滑块", { reason: "滑块未出现" });
-    return;
+    return false;
   }
   // 等弹窗动画稳定：滑块位置连续两次一致才动手，避免抓到还在移动的滑块
   for (let i = 0; i < 20; i++) {
     const before = st.sxNow;
     await sleep(jitter(120, 220));
     st = await readState();
-    if (!st || !st.slider || st.inside) return;
+    if (!st || !st.slider || st.inside) return true;
     if (Math.abs(st.sxNow - before) < 1.5) break;
   }
   for (let drag = 1; drag <= DRAG_MAX_ATTEMPTS; drag++) {
     st = await readState();
-    if (!st || st.inside) return;
+    if (!st || st.inside) return true;
     if (drag > 1) {
-      if (!st.refresh) {
-        log("重试中止", { attempt: drag, reason: "无刷新按钮" });
-        return;
+      if (st.refresh) {
+        log("点击刷新换一题", { attempt: drag });
+        try {
+          wc.executeJavaScript(`document.getElementById("aliyunCaptcha-sliding-refresh")?.click()`, true);
+        } catch {
+          /* 忽略 */
+        }
+        await sleep(jitter(500, 900));
+      } else {
+        // 新版 SDK 的弹窗 DOM 没有 refresh 元素：失败后滑块自己弹回起点，直接再拖一次
+        log("等滑块复位后重试", { attempt: drag });
       }
-      log("点击刷新换一题", { attempt: drag });
-      try {
-        wc.executeJavaScript(`document.getElementById("aliyunCaptcha-sliding-refresh")?.click()`, true);
-      } catch {
-        /* 忽略 */
-      }
-      await sleep(jitter(500, 900));
-      // 刷新后等滑块重新出现并稳定，别抓到还在移动的滑块
-      for (let i = 0; i < 30; i++) {
+      // 等滑块重新出现并回到起点（复位）稳定，别抓到还在移动/还在回弹的滑块
+      let ready = false;
+      for (let i = 0; i < 40; i++) {
         st = await readState();
-        if (!st || st.inside) return;
-        if (st.slider) break;
-        await sleep(120);
+        if (!st || st.inside) return true;
+        if (st.slider && st.sxNow <= st.trackX + 2) {
+          ready = true;
+          break;
+        }
+        await sleep(150);
       }
-      if (!st || !st.slider) {
-        log("刷新后滑块未出现", { attempt: drag });
-        return;
+      if (!ready) {
+        log("重试中止", { attempt: drag, reason: "滑块未复位" });
+        return false;
       }
       const before = st.sxNow;
       for (let i = 0; i < 15; i++) {
         await sleep(jitter(100, 180));
         st = await readState();
-        if (!st || !st.slider) return;
+        if (!st || !st.slider) return true;
         if (Math.abs(st.sxNow - before) < 1.5 && st.sxNow <= st.trackX + 2) break;
       }
     }
     const { sx, sy, ex: rawEx, vw } = st;
     const ex = Math.min(rawEx, vw - 3);
-    const overshoot = jitter(2, 6);
+    // 过冲最多 3px（滑块到顶后鼠标略冲出去一点再回拉到对齐点，不把滑块顶出轨道）
+    const overshoot = jitter(1, 3);
     const target = ex + overshoot;
     // 先移到滑块左侧，再回到滑块中心——真人不会瞬移到按下点
     mv(sx - jitter(20, 55), sy + jitter(-5, 5), 0);
@@ -352,11 +360,11 @@ async function autoDragSlider(wc) {
       const cur = await readState();
       if (!cur || cur.inside) {
         log("验证通过", { attempt: drag });
-        return;
+        return true;
       }
       if (cur.slider === false) {
         log("滑块消失", { attempt: drag });
-        return; // 验证完成或失败重载
+        return true; // 验证完成或失败重载，交给 SDK 回调/页面收口
       }
       if (i >= 10 && cur.slider && cur.sxNow <= cur.trackX + 4) {
         reset = true;
@@ -368,6 +376,7 @@ async function autoDragSlider(wc) {
     else log("拖动未通过", { attempt: drag, reason: "等待超时" });
   }
   log("自动拖滑块结束", { result: "未通过", attempts: DRAG_MAX_ATTEMPTS });
+  return false;
 }
 
 /**
@@ -385,7 +394,7 @@ function solveCaptcha(cfg, opts) {
     return Promise.resolve({ ok: false, needCaptcha: true, message: "无图形环境无法过人机校验；请在桌面版号池页手动领取，再用「导出选中账号」的凭据 JSON 导入到容器" });
   }
   // electron API 只在桌面路径可达（上方守卫已拦截 headless），惰性 require 让本文件在容器内可安全加载
-  const { BrowserWindow, ipcMain } = require("electron");
+  const { BrowserWindow, ipcMain, screen } = require("electron");
   if (pending) {
     return pending.then(
       () => solveCaptcha(cfg, opts),
@@ -467,22 +476,37 @@ function solveCaptcha(cfg, opts) {
       },
       auto ? AUTO_SOLVE_WATCHDOG_MS : SOLVE_WATCHDOG_MS
     );
-    // 非强制显示时，先等 1.2s 尝试无感验证；自动模式改走「屏外自动拖滑块」，
+    // 非强制显示时，先等 1.2s 尝试无感验证；自动模式改走「屏内透明窗口自动拖滑块」，
     // 手动模式才显示窗口让用户亲自拖
     if (!forceShow) {
       showTimer = setTimeout(() => {
         if (settled || win.isDestroyed()) return;
         if (auto) {
-          // 自动拖：窗口移到屏外显示（保证 SDK 正常渲染滑块），用户看不到，不弹窗
+          // 自动拖：必须留在屏幕内——窗口被移到屏外时 Chromium 判定页面 hidden，会直接丢弃
+          // sendInputEvent 的鼠标事件（滑块纹丝不动）。改为屏内 + 完全透明 + 不抢焦点 + 忽略鼠标，
+          // 用户看不到也点不到，但页面可见、事件正常派发
           try {
-            win.setPosition(-4000, -4000);
+            const wa = screen.getPrimaryDisplay().workArea;
+            win.setPosition(wa.x + 8, wa.y + 8);
+            win.setOpacity(0);
+            win.setIgnoreMouseEvents(true);
             win.showInactive();
             win.setSkipTaskbar(true);
           } catch {
             /* 忽略 */
           }
           log("自动拖滑块开始", { sceneId: String(cfg.sceneId || "") });
-          autoDragSlider(win.webContents).catch((e) => log("自动拖滑块异常", { message: String((e && e.message) || e) }));
+          autoDragSlider(win.webContents)
+            .then((passed) => {
+              // 拖完仍未通过（多次失败/滑块消失却无回调）：已明确过人机校验失败，不必等满 60s 看门狗
+              if (passed) return;
+              log("自动拖滑块未通过", { sceneId: String(cfg.sceneId || "") });
+              done({ ok: false, needCaptcha: true, skipped: true, message: "自动人机校验未通过：需要人工完成滑块验证" });
+            })
+            .catch((e) => {
+              log("自动拖滑块异常", { message: String((e && e.message) || e) });
+              done({ ok: false, needCaptcha: true, skipped: true, message: "自动人机校验未通过：需要人工完成滑块验证" });
+            });
         } else {
           try {
             win.show();

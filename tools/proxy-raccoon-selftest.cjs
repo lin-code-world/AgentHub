@@ -318,6 +318,12 @@ async function T(name, fn) {
         setPosition(x, y) {
           this.position = [x, y];
         }
+        setOpacity(v) {
+          this.opacity = v;
+        }
+        setIgnoreMouseEvents(v) {
+          this.ignoreMouse = v;
+        }
         setSkipTaskbar(v) {
           this.skipTaskbar = v;
         }
@@ -330,6 +336,7 @@ async function T(name, fn) {
       const electron = {
         BrowserWindow,
         ipcMain,
+        screen: { getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }) },
         contextBridge: {
           exposeInMainWorld: (name, fn) => {
             page[name] = fn;
@@ -456,9 +463,11 @@ async function T(name, fn) {
         },
       });
       await new Promise((resolve) => setTimeout(resolve, 1300));
-      // 自动模式无感未过走屏外自动拖：不向用户弹窗（shown=false），窗口移到屏外 + 跳过任务栏
+      // 自动模式无感未过走自动拖：窗口留在屏内（屏外会丢鼠标事件）但完全透明、不抢焦点、跳过任务栏
       assert.strictEqual(autoShow.win.shown, false, "自动模式不得向用户显示验证窗口");
-      assert.deepStrictEqual(autoShow.win.position, [-4000, -4000], "自动拖窗口应移到屏外");
+      assert.deepStrictEqual(autoShow.win.position, [8, 8], "自动拖窗口应留在屏内（屏外会丢鼠标事件）");
+      assert.strictEqual(autoShow.win.opacity, 0, "自动拖窗口应完全透明，用户看不到");
+      assert.strictEqual(autoShow.win.ignoreMouse, true, "自动拖窗口应忽略鼠标事件，不挡用户操作");
       assert.strictEqual(autoShow.win.skipTaskbar, true, "自动拖窗口应跳过任务栏");
     } finally {
       autoShow.win.destroy();
@@ -486,8 +495,9 @@ async function T(name, fn) {
       const peakIdx = xs.indexOf(peak);
       for (let i = 1; i <= peakIdx; i++) assert.ok(xs[i] >= xs[i - 1], `拖动主段应单调向右（第 ${i} 点 ${xs[i]} < ${xs[i - 1]}）`);
       for (let i = peakIdx + 1; i < xs.length; i++) assert.ok(xs[i] <= xs[i - 1], `过冲后应回拉（第 ${i} 点 ${xs[i]} > ${xs[i - 1]}）`);
-      assert.ok(peak > 328, "末端应过冲到轨道终点之外，实际峰值=" + peak);
-      assert.strictEqual(xs[xs.length - 1], 328, "回拉后应停在轨道终点");
+      // 鼠标终点 = 滑块中心对齐轨道右缘（20 + 300 - 20 = 300），过冲仅 1~3px，绝不把滑块顶出轨道
+      assert.ok(peak > 300 && peak <= 303, "末端应略微过冲后回拉到轨道右缘，实际峰值=" + peak);
+      assert.ok(xs[xs.length - 1] >= 300 && xs[xs.length - 1] <= 303, "回拉后应停在轨道终点，实际=" + xs[xs.length - 1]);
     } finally {
       autoDrag.win.destroy();
       await autoDrag.result;
@@ -522,6 +532,65 @@ async function T(name, fn) {
       planId: "weekend",
       claimToken: undefined,
     });
+  });
+
+  await T("T11 一键签到先自动后人手动、单账号直接手动、自动 tick 不弹窗", async () => {
+    const proxy = require("../electron/backend/proxy/index.cjs");
+    const initial = { claimToken: "ct-1", captcha: { sceneId: "scene-1", region: "cn", verifyMode: "callback" } };
+    const mk = (outcomes) => {
+      const seen = [];
+      const onVerify = async (vp) => {
+        assert.strictEqual(vp, "vp-ok", "过码后应带 verifyParam 重调 checkin");
+        return { ok: true, claimed: true, credit: 300, message: "已领取每日积分（+300）" };
+      };
+      const solve = async (cfg, opts) => {
+        seen.push(!!(opts && opts.auto) ? "auto" : "manual");
+        const o = outcomes.shift() || { ok: false, needCaptcha: true, message: "未通过" };
+        if (o.ok) {
+          // 自动/手动过码后按真实流程拿 verifyParam 重调 checkin
+          const claim = o.param ? await opts.onVerify(o.param) : undefined;
+          return { ok: true, verifyParam: o.param || "", region: "cn", claimResult: claim };
+        }
+        return o;
+      };
+      return { seen, solve, onVerify };
+    };
+
+    // ① 一键签到：自动一次通过 → 不弹手动窗
+    const one = mk([{ ok: true, param: "vp-ok" }]);
+    const r1 = await proxy.solveCheckinCaptcha({ account: {}, secrets: {}, initial, autoFirst: true, onVerify: one.onVerify, solveCaptcha: one.solve });
+    assert.strictEqual(r1.ok, true);
+    assert.deepStrictEqual(one.seen, ["auto"], "自动通过后不应再弹手动窗");
+
+    // ② 一键签到：自动没过（needCaptcha）→ 回退手动弹窗并成功
+    const two = mk([
+      { ok: false, needCaptcha: true, skipped: true, message: "自动人机校验未通过" },
+      { ok: true, param: "vp-ok" },
+    ]);
+    const r2 = await proxy.solveCheckinCaptcha({ account: {}, secrets: {}, initial, autoFirst: true, onVerify: two.onVerify, solveCaptcha: two.solve });
+    assert.strictEqual(r2.ok, true);
+    assert.deepStrictEqual(two.seen, ["auto", "manual"], "自动失败后应回退一次手动弹窗");
+
+    // ③ 单账号签到（interactive）：直接手动弹窗，不先跑自动
+    const three = mk([{ ok: true, param: "vp-ok" }]);
+    const r3 = await proxy.solveCheckinCaptcha({ account: {}, secrets: {}, initial, interactive: true, onVerify: three.onVerify, solveCaptcha: three.solve });
+    assert.strictEqual(r3.ok, true);
+    assert.deepStrictEqual(three.seen, ["manual"], "单账号签到应直接走手动弹窗");
+
+    // ④ 自动 tick（非 interactive、非 autoFirst）：只跑自动，失败标 skipped 不弹窗
+    const four = mk([{ ok: false, needCaptcha: true, skipped: true, message: "自动人机校验未通过" }]);
+    const r4 = await proxy.solveCheckinCaptcha({ account: {}, secrets: {}, initial, onVerify: four.onVerify, solveCaptcha: four.solve });
+    assert.strictEqual(r4.ok, false);
+    assert.strictEqual(r4.needCaptcha, true);
+    assert.strictEqual(r4.skipped, true);
+    assert.deepStrictEqual(four.seen, ["auto"], "自动 tick 不得弹手动窗");
+
+    // ⑤ 一键签到：自动阶段遇到非人机类业务错误（needCaptcha=false）→ 不再回退弹窗
+    const five = mk([{ ok: false, needCaptcha: false, message: "积分领取处理中，请稍后重试" }]);
+    const r5 = await proxy.solveCheckinCaptcha({ account: {}, secrets: {}, initial, autoFirst: true, onVerify: five.onVerify, solveCaptcha: five.solve });
+    assert.strictEqual(r5.ok, false);
+    assert.ok(/积分领取处理中/.test(r5.message), "业务错误原因应保留，实际=" + r5.message);
+    assert.deepStrictEqual(five.seen, ["auto"], "非人机类错误不应再弹手动窗");
   });
 
   // ===== 思考参数归一（issue #78）：上游对 GLM 系发 off 直接 400（真实流水实证）=====

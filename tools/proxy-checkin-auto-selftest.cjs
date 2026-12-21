@@ -28,7 +28,10 @@ const store = require("../electron/backend/proxy/store.cjs");
 // —— 安全闸门：数据目录必须落在沙箱内 ——
 const _dataDir = path.resolve(process.env.AGENTHUB_DATA_DIR).toLowerCase();
 const _inSandbox = path.resolve(store.proxyDir()).toLowerCase().startsWith(_dataDir);
-if (!_inSandbox) { console.error("拒绝运行：数据目录不在沙箱内（" + store.proxyDir() + "）"); process.exit(2); }
+if (!_inSandbox) {
+  console.error("拒绝运行：数据目录不在沙箱内（" + store.proxyDir() + "）");
+  process.exit(2);
+}
 
 let pass = 0;
 function ok(name, cond) {
@@ -47,8 +50,14 @@ fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
 fs.writeFileSync(cfgPath, JSON.stringify({ proxy: { checkinAuto: true, checkinAutoTime: "08:30" } }, null, 2), "utf8");
 let c1 = config.loadConfig();
 ok("旧字段不再出现在配置结果里", !("checkinAuto" in c1.proxy) && !("checkinAutoTime" in c1.proxy));
-ok("全渠道铺满规则并沿用旧时间", CHECKIN_IDS.every((id) => c1.proxy.checkinAutoRules[id]?.enabled === true && c1.proxy.checkinAutoRules[id].time === "08:30"));
-ok("迁移默认不抖动", CHECKIN_IDS.every((id) => c1.proxy.checkinAutoRules[id].jitterMin === 0));
+ok(
+  "全渠道铺满规则并沿用旧时间",
+  CHECKIN_IDS.every((id) => c1.proxy.checkinAutoRules[id]?.enabled === true && c1.proxy.checkinAutoRules[id].time === "08:30")
+);
+ok(
+  "迁移默认不抖动",
+  CHECKIN_IDS.every((id) => c1.proxy.checkinAutoRules[id].jitterMin === 0)
+);
 
 // 防覆盖：磁盘上已有用户规则时，旧字段不再搬运（否则手改的规则会被旧值盖掉）
 fs.writeFileSync(cfgPath, JSON.stringify({ proxy: { checkinAuto: true, checkinAutoTime: "08:30", checkinAutoRules: { trae: { enabled: false, time: "13:00", jitterMin: 5 } } } }, null, 2), "utf8");
@@ -93,7 +102,10 @@ store.noteCheckin(accId, { ok: false, message: "x".repeat(600) }, "checkin");
 row = store.listAccounts("trae").find((a) => a.id === accId);
 ok("失败原因截断 400 字", row.checkin.message.length === 400);
 const others = store.listAccounts("trae").filter((a) => a.id !== accId);
-ok("无记录账号 checkin 为 null", others.every((a) => a.checkin === null));
+ok(
+  "无记录账号 checkin 为 null",
+  others.every((a) => a.checkin === null)
+);
 // 9074 设备级限流：冷却落库、跨次保留、成功清除
 store.noteCheckinCooldown(accId, 2);
 row = store.listAccounts("trae").find((a) => a.id === accId);
@@ -175,7 +187,10 @@ if (index && typeof index.checkinPlannedAt === "function" && typeof index.checki
     const dy = `2026-06-${String(d).padStart(2, "0")}`;
     for (const ch of ["trae", "workbuddy", "zcode"]) {
       const p = checkinPlannedAt(dy, ch, ruleLate);
-      if (p > at(2026, 6, d, 23, 59)) { crossCase = { dy, ch, next: `2026-06-${String(d + 1).padStart(2, "0")}`, p }; break; }
+      if (p > at(2026, 6, d, 23, 59)) {
+        crossCase = { dy, ch, next: `2026-06-${String(d + 1).padStart(2, "0")}`, p };
+        break;
+      }
     }
   }
   ok("存在 23:30+180 分钟抖动跨到次日凌晨的实例（前置条件）", !!crossCase, JSON.stringify(crossCase && { dy: crossCase.dy, ch: crossCase.ch }));
@@ -212,6 +227,8 @@ ok("号池页有自动签到设置弹窗", /autoDlg/.test(view) && /saveAutoChec
 ok("号池页行内三态与详情弹窗", /checkinRowState/.test(view) && /checkinDetailTag/.test(view));
 ok("checkinBatch 处理 9074 轮换与冷却", /rotateCheckinDevice/.test(idx) && /noteCheckinCooldown/.test(idx));
 ok("自动签到预检跳过已签", /今日已签到（预检跳过）/.test(idx));
+ok("一键签到带 autoFirst，单账号不带", /autoFirst: !accountId && act === "checkin"/.test(idx));
+ok("人机校验编排已抽成 solveCheckinCaptcha", /async function solveCheckinCaptcha\(/.test(idx));
 ok("预检排除 deferred 与 windowClosed（都不算已成功）", /acc\.checkin\.deferred !== true && acc\.checkin\.windowClosed !== true/.test(idx));
 ok("改自动签到时间清当天记号与延后（ZCode 改时间后可重跑）", /delete lastAutoCheckinDay\[channel\]/.test(idx) && /delete autoDeferredUntil\[channel\]/.test(idx));
 const adSrc = read("electron/backend/proxy/adapters.cjs");

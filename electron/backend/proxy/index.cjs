@@ -473,14 +473,53 @@ async function completeCheckinCaptcha({ ad, account, secrets, initial, captchaRe
       });
     }
   }
-  return (captchaResult && captchaResult.claimResult) || {
+  return (
+    (captchaResult && captchaResult.claimResult) || {
+      ok: false,
+      needCaptcha: !!(captchaResult && captchaResult.needCaptcha),
+      message: (captchaResult && captchaResult.message) || "人机校验未完成",
+    }
+  );
+}
+
+/** 自动人机校验失败后的统一收口：保留原因，标记 skipped 与 needCaptcha */
+function skippedCheckinResult(r, cap) {
+  const needCaptcha = !!(cap && cap.needCaptcha);
+  return {
+    ...(r || {}),
     ok: false,
-    needCaptcha: !!(captchaResult && captchaResult.needCaptcha),
-    message: (captchaResult && captchaResult.message) || "人机校验未完成",
+    needCaptcha,
+    skipped: true,
+    message: (r && r.message) || (needCaptcha ? "该操作需要完成一次人机校验，请到号池页手动点「签到」/「一键签到」" : "自动人机校验未完成，请稍后重试"),
   };
 }
 
-async function checkinBatch({ channel, accountId, action, interactive }) {
+/** 签到人机校验编排（checkinBatch 与自测共用）：
+ *  - autoFirst（渠道级「一键签到」）：先自动（无感 / 自动拖滑块），人机校验没过再弹官方 SDK 验证窗人工拖；
+ *  - interactive（单账号行内「签到/重新签到」）：直接弹窗人工拖；
+ *  - 其余（定时自动签到 / OAuth 登录后自动签到）：纯自动，不弹窗，失败如实标 skipped。 */
+async function solveCheckinCaptcha({ ad, account, secrets, initial, interactive, autoFirst, onVerify, solveCaptcha = platform.solveCaptcha }) {
+  const finish = (cap) => completeCheckinCaptcha({ ad, account, secrets, initial, captchaResult: cap });
+  if (autoFirst) {
+    const cap = await solveCaptcha(initial.captcha, { auto: true, onVerify });
+    const r = await finish(cap);
+    if (r && r.ok) return r;
+    // 只有「自动人机校验未通过」才值得再弹窗让用户手动拖；其它业务错误（如领取处理中）原样收口
+    if (!(r && r.needCaptcha)) return skippedCheckinResult(r, cap);
+    const manualCap = await solveCaptcha(initial.captcha, { onVerify });
+    return finish(manualCap);
+  }
+  if (interactive) {
+    const cap = await solveCaptcha(initial.captcha, { onVerify });
+    return finish(cap);
+  }
+  const cap = await solveCaptcha(initial.captcha, { auto: true, onVerify });
+  const r = await finish(cap);
+  if (r && r.ok) return r;
+  return skippedCheckinResult(r, cap);
+}
+
+async function checkinBatch({ channel, accountId, action, interactive, autoFirst }) {
   const acts = ["status", "checkin", "trial"];
   const act = acts.includes(String(action)) ? String(action) : "checkin";
   if (checkinBusy && act !== "status") return { ok: false, action: act, total: 0, okCount: 0, rows: [], message: "签到进行中" };
@@ -551,8 +590,8 @@ async function checkinBatch({ channel, accountId, action, interactive }) {
             }
           }
           // 人机校验二段流（zcode 领奖励 / 小浣熊领每日积分同款）：适配器返回 needCaptcha 时，
-          // 手动发起的签到/领取弹官方 SDK 验证窗拿 verifyParam 重调一次；无人值守的自动 tick
-          // 也先用官方 SDK 跑无感验证（免滑块时自动领取），未通过则显示验证窗等待手动完成滑块
+          // 按发起方式分流——渠道级「一键签到」先自动（无感/自动拖滑块），没过再弹窗人工拖；
+          // 单账号手动签到直接弹官方 SDK 验证窗；定时自动签到纯自动不弹窗
           if (r && r.needCaptcha && r.captcha && r.captcha.sceneId && typeof ad.checkin === "function") {
             const initial = r;
             const onVerify = (verifyParam) =>
@@ -561,23 +600,7 @@ async function checkinBatch({ channel, accountId, action, interactive }) {
                 planId: initial.planId,
                 claimToken: initial.claimToken,
               });
-            if (interactive) {
-              const cap = await platform.solveCaptcha(initial.captcha, { onVerify });
-              r = await completeCheckinCaptcha({ ad, account: acc, secrets, initial, captchaResult: cap });
-            } else {
-              const cap = await platform.solveCaptcha(initial.captcha, { auto: true, onVerify });
-              r = await completeCheckinCaptcha({ ad, account: acc, secrets, initial, captchaResult: cap });
-              if (!r || !r.ok) {
-                const needCaptcha = !!(cap && cap.needCaptcha);
-                r = {
-                  ...(r || {}),
-                  ok: false,
-                  needCaptcha,
-                  skipped: true,
-                  message: (r && r.message) || (needCaptcha ? "该操作需要完成一次人机校验，请到号池页手动点「签到」/「一键签到」" : "自动人机校验未完成，请稍后重试"),
-                };
-              }
-            }
+            r = await solveCheckinCaptcha({ ad, account: acc, secrets, initial, interactive, autoFirst, onVerify });
           }
         } else r = typeof ad.trial === "function" ? await ad.trial(acc, secrets) : { ok: false, message: "该渠道没有加油包" };
         // 【已移除】国际版「每日活跃」三件套调用（2026-10-31）。原实现在 trial 之后自动跑
@@ -1513,14 +1536,18 @@ function register(ipcMain) {
 
   // ===== 签到（Trae ug 签到 / WB 双区 daily-checkin / WB AI trial 加油包 / ZCode 领取奖励，实测端点） =====
   // 批量签到动作见模块级 checkinBatch（手动 IPC 与定时自动签到共用）；
-  // 手动发起 interactive=true——zcode 领取需要人机校验时允许弹官方 SDK 验证窗
+  // 手动发起 interactive=true——需要人机校验时允许弹官方 SDK 验证窗；
+  // 渠道级「一键签到」（不指定单账号）另加 autoFirst：先跑自动（无感/拖滑块），没过再回退弹窗人工拖
   ipcMain.handle(
     "proxy_checkin_status",
     handle(({ channel, accountId }) => checkinBatch({ channel, accountId, action: "status" }))
   );
   ipcMain.handle(
     "proxy_checkin_run",
-    handle(({ channel, accountId, action }) => checkinBatch({ channel, accountId, action: action || "checkin", interactive: true }))
+    handle(({ channel, accountId, action }) => {
+      const act = action || "checkin";
+      return checkinBatch({ channel, accountId, action: act, interactive: true, autoFirst: !accountId && act === "checkin" });
+    })
   );
   // 按渠道设置自动签到（号池页「自动签到」弹窗）：写整体配置的 proxy.checkinAutoRules，
   // tick 每 60s 动态读盘，保存即生效；读源在 proxy_pool 的渠道视图（checkinAuto 字段）
@@ -2246,6 +2273,7 @@ module.exports = {
   checkinPlannedAt,
   checkinDueKey,
   completeCheckinCaptcha,
+  solveCheckinCaptcha,
   parseAccountsJson,
   normalizeAccountJson,
   METADATA_ONLY_MESSAGE,
