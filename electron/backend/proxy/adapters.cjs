@@ -20,6 +20,7 @@ const util = require("./util.cjs");
 const raccoonAuth = require("./raccoonAuth.cjs");
 const config = require("../config.cjs");
 const platform = require("./platform/index.cjs");
+const traeV3 = require("./trae/agentv3.cjs");
 
 function proxyConfig() {
   try {
@@ -712,10 +713,15 @@ const trae = {
 
   /**
    * 对话主流程：emit 结构化事件（delta/usage/finish/error），返回上游级结果供换号决策
+   * 2026-12 起上游按端点拒绝旧 llm_utils_chat（403 access_rejected [U002]）：
+   * 优先走新通道 agent-v3（create_agent_task，加密请求体），未配置 agentV3Url 时才回退旧接口。
    * 官方域优先，网络层失败回退社区镜像域（镜像兜底）
    */
   async chat({ account, secrets, model, body, emit }) {
     const c = this.cfg();
+    if (c.agentV3Url) {
+      return await this.chatAgentV3({ account, secrets, model, body, emit });
+    }
     const payload = JSON.stringify(this.rewriteBody(model, body, account));
     const base = this.headers(account, secrets);
     let lastErr = null;
@@ -731,6 +737,74 @@ const trae = {
       }
     }
     throw lastErr || new Error("上游不可达");
+  },
+
+  /** agent-v3 通道：加密请求体 + 官方客户端头，返回与 chatOnce 同形 result（status/planLimit） */
+  async chatAgentV3({ account, secrets, model, body, emit }) {
+    const c = this.cfg();
+    const { deviceId, machineId } = deviceIds(account);
+    const taskBody = traeV3.buildAgentTaskBody({
+      model,
+      messages: body && body.messages,
+      uid: account && account.uid,
+      deviceId,
+      token: secrets.token,
+      now: new Date(),
+    });
+    const at = Math.floor(Date.now() / 1000);
+    const sealed = traeV3.sealBody(JSON.stringify(taskBody), { at });
+    const headers = traeV3.buildAgentTaskHeaders({ secrets, account, deviceId, machineId, sealed });
+    const url = c.agentV3Url;
+    const { resp, cancelTimer } = await fetchStream(url, {
+      method: "POST",
+      headers,
+      body: sealed.body,
+      // 新通道排队期可能 260s 无任何事件（request_wait_in_queue 每秒一个），
+      // 通用 30s 首字节预算会在排队途中误杀——trae 单独用排队等待预算（默认 300s）
+      firstByteMs: traeV3.firstByteBudgetMs(c),
+    });
+    let settled = false;
+    let produced = false;
+    let sawError = false;
+    const result = { status: 200, planLimit: false };
+    try {
+      await pumpSse(resp, (event, raw) => {
+        if (!settled) {
+          settled = true;
+          cancelTimer();
+        }
+        const data = parseJson(raw);
+        const frame = { event, data: typeof raw === "string" ? raw : JSON.stringify(data || {}) };
+        if (!data && !event) return;
+        const { emits } = traeV3.frameToEmit(frame);
+        for (const ev of emits) {
+          if (ev.type === "delta") {
+            if (util.hasConsumableDelta(ev.delta)) produced = true;
+            emit(ev);
+          } else if (ev.type === "usage") {
+            emit(ev);
+          } else if (ev.type === "finish") {
+            emit(ev);
+          } else if (ev.type === "error") {
+            sawError = true;
+            const code = Number(ev.code) || 0;
+            if (code === 1005) result.planLimit = true;
+            emit(ev);
+          }
+        }
+      });
+    } finally {
+      cancelTimer();
+    }
+    if (!result.planLimit && !sawError && (!settled || !produced)) {
+      throw Object.assign(new Error(settled
+        ? "上游返回了事件但没有任何可用内容（空响应，通常为余额耗尽/账号被限）"
+        : "上游接受了请求但未返回任何事件（空流，通常为余额耗尽/账号被限）"), {
+        status: 502,
+        emptyStream: true,
+      });
+    }
+    return result;
   },
 
   async chatOnce(url, headers, payload, model, emit) {
@@ -931,26 +1005,60 @@ const trae = {
   },
 
   /** 签到领取：3.4.38 客户端固定 POST + Cloud-IDE-JWT + 设备头 + body {req_source:1}；
-   *  code 1001 = 服务不开放；「已签到」文案 = 幂等成功；9074 = 设备级限流（调用方换设备号重试） */
+   *  code 1001 = 服务不开放；「已签到」文案 = 幂等成功；9074 = 设备级限流（调用方换设备号重试）。
+   *  上游可能「接口 code 0 但静默丢单、状态晚 ~20 秒才翻转」（参考 trae2api-hub 的 claim_checkin）：
+   *  领取后回查状态，未翻成已签到就隔一会儿再领一次（最多 2 次），以状态为准不把 200 当成功。 */
   async checkin(account, secrets) {
     const c = this.cfg();
     const base = c.checkinBase || "https://api.trae.cn";
-    const r = await httpJson(`${base}/trae/api/v2/ug/checkin_credits/claim`, {
-      method: "POST",
-      headers: this.ugHeaders(account, secrets, checkinDeviceGeneration(account)),
-      body: JSON.stringify({ req_source: 1 }),
-    }).catch((e) => ({ ok: false, status: 0, data: null, message: String((e && e.message) || e) }));
-    const code = Number((r.data && r.data.code) ?? 0);
-    const msg = String((r.data && r.data.message) || r.message || "");
-    if (code === 1001) return { ok: true, unavailable: true, code, message: "签到服务未对该账号开放（官方接口 code 1001）" };
-    if (code !== 0 && code !== 200) {
-      const already = /已签到|已经签到|already/i.test(msg);
-      return { ok: already, already, code, message: msg || `签到失败 HTTP ${r.status}` };
+    // 先看状态：已签到直接幂等返回，避免重复领取
+    const before = await this.checkinStatus(account, secrets);
+    if (before.ok && before.checkedIn === true) {
+      return { ok: true, already: true, message: before.message || "今日已签到", status: before };
     }
-    if (!r.ok || !r.data) return { ok: false, code, message: msg || `签到失败 HTTP ${r.status}` };
-    // 领取后回查状态拿积分明细
-    const st = await this.checkinStatus(account, secrets);
-    return { ok: true, already: false, message: (r.data.message || "签到成功"), status: st.ok ? st : null };
+    const tryClaim = () =>
+      httpJson(`${base}/trae/api/v2/ug/checkin_credits/claim`, {
+        method: "POST",
+        headers: this.ugHeaders(account, secrets, checkinDeviceGeneration(account)),
+        body: JSON.stringify({ req_source: 1 }),
+      }).catch((e) => ({ ok: false, status: 0, data: null, message: String((e && e.message) || e) }));
+    let r = null;
+    let st = null;
+    // 最多 2 次领取：第一次未确认到账时等 20s（可用 proxy.checkinConfirmDelayMs 调整）再领一次
+    const delayMs = Math.max(0, Number(proxyConfig().checkinConfirmDelayMs || 20000));
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0) await new Promise((res) => setTimeout(res, delayMs));
+      r = await tryClaim();
+      const code = Number((r.data && r.data.code) ?? 0);
+      const msg = String((r.data && r.data.message) || r.message || "");
+      if (code === 1001) return { ok: true, unavailable: true, code, message: "签到服务未对该账号开放（官方接口 code 1001）" };
+      if (code !== 0 && code !== 200) {
+        const already = /已签到|已经签到|already/i.test(msg);
+        if (already) return { ok: true, already: true, code, message: msg || "今日已签到" };
+        // 非幂等失败：不重试（重试也是同样错误），直接返回
+        return { ok: false, code, message: msg || `签到失败 HTTP ${r.status}` };
+      }
+      if (!r.ok || !r.data) return { ok: false, code, message: msg || `签到失败 HTTP ${r.status}` };
+      // 领取后回查状态：没有翻成 checkedIn 就是极可能被静默丢单 → 再领一次
+      st = await this.checkinStatus(account, secrets);
+      if (st.ok && st.checkedIn === true) {
+        const earned = Math.max(0, (Number(st.credits) || 0) - (Number(before.credits) || 0));
+        return {
+          ok: true,
+          already: false,
+          message: r.data.message || (earned > 0 ? `签到成功（+${earned}）` : "签到成功"),
+          status: st,
+          earned,
+        };
+      }
+    }
+    // 领了两次状态仍未翻转：不把接口 200 当成功（否则当天被标记已签、积分却没到账）
+    return {
+      ok: false,
+      code: 0,
+      message: "签到接口返回成功但服务端状态未翻转（可能被上游静默丢单）",
+      status: st && st.ok ? st : null,
+    };
   },
 
   /** 9074 设备级限流：递增设备号代数并返回新代数，调用方据此重发一次 */

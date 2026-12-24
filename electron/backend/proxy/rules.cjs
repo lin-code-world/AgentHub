@@ -48,8 +48,12 @@ const DEFAULTS = {
       // agent 域（对话/模型目录）实证只有一个 mchost.guru（AgentHost）；
       // api.trae.cn 只服务 /trae/api/v2/...（ug/pay），打 /api/agent/... 会吃 TLB 404，
       // 故镜像默认留空（官方镜像域可用时在此填写完整 URL）
+      // 旧对话接口（2026-12 已被上游按端点拒绝：403 access_rejected [U002]），保留供回退/自测
       chatUrl: "https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat",
       mirrorChatUrl: "",
+      // 新对话通道 agent-v3（2026-12 官方客户端切换后的接口，POST create_agent_task）：
+      // 独立域名 api5-normal.mchost.guru（mchost.guru 的新分片）
+      agentV3Url: "https://api5-normal.mchost.guru/api/agent/v3/create_agent_task",
       creditsUrl: "https://api.trae.cn/trae/api/v2/pay/ide_user_ent_usage",
       exchangeUrl: "https://api.trae.com.cn/cloudide/api/v3/trae/oauth/ExchangeToken",
       userInfoUrl: "https://api.trae.com.cn/cloudide/api/v3/trae/GetUserInfo",

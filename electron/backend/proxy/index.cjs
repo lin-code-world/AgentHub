@@ -528,7 +528,7 @@ async function checkinBatch({ channel, accountId, action, interactive, autoFirst
     const accounts = store.listAccounts().filter((a) => (!channel || a.channel === channel) && (!accountId || a.id === accountId) && a.hasToken && a.status !== "disabled");
     const rows = [];
     for (const acc of accounts) {
-      // 避免突发并发风控：多账号批量操作（非纯状态查询）在账号之间注入 800ms ~ 2000ms 随机抖动
+      // 避免突发并发风控：多账号批量操作（非纯状态查询）在账号之间注入 800ms ~ 2000ms 随机间隔
       if (act !== "status" && accounts.length > 1 && rows.length > 0) {
         const jitter = 800 + Math.floor(Math.random() * 1200);
         await new Promise((r) => setTimeout(r, jitter));
@@ -686,13 +686,15 @@ let autoDeferredUntil = {};
 // 各渠道串行跑的运行标志：checkinBatch 有全局互斥，并行发起会让后一个渠道直接被拒
 let autoRunning = false;
 
-/** 抖动偏移（毫秒）：同一天同一渠道确定性伪随机（FNV-1a），跨天重算——
- *  到点后随机延迟 0~jitterMin 分钟执行，避免所有用户整点同时打上游 */
-function checkinJitterOffset(day, channel, jitterMin) {
+/** 抖动偏移（毫秒）：同一天同一渠道、同一账号确定性伪随机（FNV-1a），跨天重算——
+ *  到点后随机延迟 0~jitterMin 分钟执行，即同一渠道下每个账号的签到时刻各不相同。
+ *  参考 trae2api-hub 的「账号之间按 pacing 错峰（45s + 0~75s 抖动）」：这里把错峰做进
+ *  自动签到的计划时刻本身，而不是批量循环里的固定 sleep（小 jitterMin 时仍可用于防整点撞车）。 */
+function checkinJitterOffset(day, channel, jitterMin, accountKey = "") {
   const j = Math.max(0, Math.min(180, Math.round(Number(jitterMin) || 0)));
   if (!j) return 0;
   let h = 2166136261;
-  const s = `${day}|${channel}`;
+  const s = `${day}|${channel}|${accountKey}`;
   for (let i = 0; i < s.length; i++) {
     h ^= s.charCodeAt(i);
     h = Math.imul(h, 16777619);
@@ -700,34 +702,41 @@ function checkinJitterOffset(day, channel, jitterMin) {
   return (h >>> 0) % (j * 60000 + 1);
 }
 
-/** 某渠道在某日历日的计划执行时刻（该日 HH:mm + 该日该渠道的确定性抖动），毫秒时间戳 */
-function checkinPlannedAt(day, channel, rule) {
+/** 某账号在某日历日的计划执行时刻（该日 HH:mm + 该账号的确定性抖动），毫秒时间戳。
+ *  accountKey 传账号 id（缺省按即时时刻算，兼容旧调用：只有一个渠道级偏移） */
+function checkinPlannedAt(day, channel, rule, accountKey = "") {
   const [Y, M, D] = String(day).split("-").map(Number);
   const [h, m] = String((rule && rule.time) || "09:00")
     .split(":")
     .map((x) => Number(x) || 0);
   const d = new Date(Y || 1970, (M || 1) - 1, D || 1, h, m, 0, 0);
-  return d.getTime() + checkinJitterOffset(day, channel, rule && rule.jitterMin);
+  return d.getTime() + checkinJitterOffset(day, channel, rule && rule.jitterMin, accountKey);
 }
 
 /**
- * 判定渠道当前的待执行计划实例（tick 与自测共用）：
+ * 判定某账号当前的待执行计划实例（tick 与自测共用）：
  *   返回 "" = 无（未启用 / 今天已完成 / 延后窗口未到 / 未到期）
  *   返回 day = 执行今天的实例（优先；一天只跑一次，不补历史欠账）
  *   返回 prevDay = 执行昨天被抖动推到今天凌晨的实例（如 23:30 + 180 分钟 → 次日 01:30）。
  *     只按"今天"算会让靠近午夜的配置在跨天瞬间把当天计划整个跳过（次日又重算 → 天天不跑）；
  *     但仅接续「确实跨午夜且未执行」的昨日实例，未跨天的昨日欠账不补
+ *   accountKey 是账号 id：同一渠道下各账号的抖动偏移各不相同（账号之间的时间差）
  */
-function checkinDueKey(now, day, prevDay, channel, rule, lastKey, deferredUntil) {
+function checkinDueKey(now, day, prevDay, channel, rule, lastKey, deferredUntil, accountKey = "") {
   if (!rule || !rule.enabled) return "";
   if (lastKey === day) return "";
   if (now < (Number(deferredUntil) || 0)) return "";
-  if (now >= checkinPlannedAt(day, channel, rule)) return day;
+  if (now >= checkinPlannedAt(day, channel, rule, accountKey)) return day;
   const midnightToday = new Date(now);
   midnightToday.setHours(0, 0, 0, 0);
-  const prevPlanned = checkinPlannedAt(prevDay, channel, rule);
+  const prevPlanned = checkinPlannedAt(prevDay, channel, rule, accountKey);
   if (lastKey !== prevDay && prevPlanned >= midnightToday.getTime() && now >= prevPlanned) return prevDay;
   return "";
+}
+
+/** 自动签到标记键：渠道 + 账号（同一渠道下不同账号各自错峰、各自记录当天是否已签） */
+function autoCheckinKey(channel, accountId) {
+  return `${channel}:${accountId}`;
 }
 
 function checkinAutoTick() {
@@ -748,40 +757,47 @@ function checkinAutoTick() {
     const day = store.dayStr(now.getTime());
     const prevDay = store.dayStr(now.getTime() - 86400000);
     const due = [];
+    const allAccounts = store.listAccounts();
     for (const [channel, rule] of Object.entries(rules)) {
       // 关闭的渠道不签（上游启闭：调用类操作对它一律不存在）
       if (!channelOn(channel)) continue;
-      const dueKey = checkinDueKey(now.getTime(), day, prevDay, channel, rule, lastAutoCheckinDay[channel], autoDeferredUntil[channel]);
-      if (dueKey) due.push({ channel, dueKey });
+      // 抖动按「同一渠道下不同账号」错开：每个账号用自己的偏移算计划时刻，
+      // 到谁的时刻就签谁——不再是一到点把整渠道的账号一口气签掉。
+      const chAccounts = allAccounts.filter((a) => a.channel === channel && a.hasToken && a.status !== "disabled");
+      for (const acc of chAccounts) {
+        const key = autoCheckinKey(channel, acc.id);
+        const dueKey = checkinDueKey(now.getTime(), day, prevDay, channel, rule, lastAutoCheckinDay[key], autoDeferredUntil[key], acc.id);
+        if (dueKey) due.push({ channel, key, accountId: acc.id, dueKey });
+      }
     }
     if (!due.length || autoRunning) return;
     autoRunning = true;
     void (async () => {
       try {
-        for (const { channel, dueKey } of due) {
-          if (Date.now() < (autoDeferredUntil[channel] || 0)) continue;
-          lastAutoCheckinDay[channel] = dueKey;
+        for (const { channel, key, accountId, dueKey } of due) {
+          if (Date.now() < (autoDeferredUntil[key] || 0)) continue;
+          lastAutoCheckinDay[key] = dueKey;
           let res = null;
           try {
-            res = await checkinBatch({ channel, action: "checkin" });
+            res = await checkinBatch({ accountId, action: "checkin" });
           } catch {
             /* 异常留待下一轮 tick 重试 */
           }
           // 被其它签到占着（手动在跑）或异常：撤销当天标记，下一轮 tick 自然重试
           if (!res || res.ok === false) {
-            lastAutoCheckinDay[channel] = "";
+            lastAutoCheckinDay[key] = "";
             continue;
           }
           // 自动签到触发记录（明细每账号一条已在 checkinBatch 里落，这里补触发上下文一条）
-          oplog.log("info", "自动签到", `定时触发 · 成功 ${res.okCount}/${res.total}`, { channel });
+          oplog.log("info", "自动签到", `定时触发 · 成功 ${res.okCount}/${res.total}`, { channel, target: accountId });
           // deferred：撤销当天标记并记录重试时刻——60s tick 到点自会重跑并真正完成签到
           if (res.deferredRetryAt && res.deferredRetryAt > Date.now()) {
-            lastAutoCheckinDay[channel] = "";
+            lastAutoCheckinDay[key] = "";
             // 延后只在当天内生效：retryAt 一旦落在明天及以后（远期活动实例/字段异常），
             // 窗口交由次日的例行签到重新评估——不让一个渠道的 deferred 停摆它自己好几天
             const endOfDay = new Date(now);
             endOfDay.setHours(24, 0, 0, 0);
-            autoDeferredUntil[channel] = Math.min(res.deferredRetryAt, endOfDay.getTime());
+            autoDeferredUntil[key] = Math.min(res.deferredRetryAt, endOfDay.getTime());
           }
         }
       } finally {
@@ -1561,10 +1577,11 @@ function register(ipcMain) {
       cfg.proxy.checkinAutoRules = rules;
       config.saveConfig(cfg);
       // 改完时间清掉「今天已跑过」与延后记号，否则当天不会再发起：ZCode 的「活动未开启」
-      // 尤其需要——用户把时间改到上游开放后，到点应能重新领取
-      delete lastAutoCheckinDay[channel];
-      delete autoDeferredUntil[channel];
-      oplog.log("info", "网关配置", `${store.channelDisplay(channel)} 自动签到改为${enabled ? `每天 ${config.normalizeHm(time)}${Number(jitterMin) ? `（抖动 ${Number(jitterMin)} 分钟）` : ""}` : "关闭"}`, { channel });
+      // 尤其需要——用户把时间改到上游开放后，到点应能重新领取。
+      // 标记现在按「渠道:账号」存，这里把该渠道下所有账号的键一并清掉
+      for (const k of Object.keys(lastAutoCheckinDay)) if (k === channel || k.startsWith(channel + ":")) delete lastAutoCheckinDay[k];
+      for (const k of Object.keys(autoDeferredUntil)) if (k === channel || k.startsWith(channel + ":")) delete autoDeferredUntil[k];
+      oplog.log("info", "网关配置", `${store.channelDisplay(channel)} 自动签到改为${enabled ? `每天 ${config.normalizeHm(time)}${Number(jitterMin) ? `（同渠道各账号 ${Number(jitterMin)} 分钟内错峰）` : ""}` : "关闭"}`, { channel });
       return ok({ channel, ...rules[channel] });
     })
   );

@@ -145,6 +145,7 @@ async function main() {
   const headersCfg = JSON.parse(headersBackup);
   headersCfg.trae.chatUrl = "http://127.0.0.1:19532/trae/chat";
   headersCfg.trae.mirrorChatUrl = "";
+headersCfg.trae.agentV3Url = "";
   headersCfg.workbuddy.chatUrl = "http://127.0.0.1:19532/wb/chat";
   // WB AI 的 chat 先试 consoleChatUrl 再试 chatUrl（非 404/405 直接上抛）——必须也指向假上游，
   // 否则请求打到真实上游吃 401，fake 计数恒 0

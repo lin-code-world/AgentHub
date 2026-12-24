@@ -153,6 +153,10 @@ if (index && typeof index.checkinJitterOffset === "function") {
   ok("偏移落在 0~jitterMin 分钟内", v >= 0 && v <= 30 * 60000);
   const diff = new Set(["trae", "workbuddy", "zcode", "qoder", "lobster"].map((ch) => j("2026-10-09", ch, 30)));
   ok("不同渠道偏移不全都相同", diff.size > 1);
+  // 2026-12 起抖动是「同一渠道下不同账号之间」的时间差：同渠道多账号各自偏移
+  const accOffsets = new Set(["acc-a", "acc-b", "acc-c", "acc-d"].map((k) => j("2026-10-09", "trae", 30, k)));
+  ok("同一渠道下不同账号偏移各不相同（账号之间有签到时间差）", accOffsets.size > 1);
+  ok("同渠道同账号的偏移当天固定（确定性）", j("2026-10-09", "trae", 30, "acc-a") === j("2026-10-09", "trae", 30, "acc-a"));
   ok("超范围抖动被钳到 180 分钟内", j("2026-10-09", "trae", 9999) <= 180 * 60000);
 }
 if (index && typeof index.checkinPlannedAt === "function" && typeof index.checkinDueKey === "function") {
@@ -180,6 +184,16 @@ if (index && typeof index.checkinPlannedAt === "function" && typeof index.checki
 
   // 昨日未跨天的欠账不补：昨天 09:00 的计划在今天 08:00（今天计划未到）时不被补跑
   ok("昨日未跨天的欠账不补", checkinDueKey(at(2026, 10, 9, 8, 0), day, prevDay, "trae", rule9, "", 0) === "");
+
+  // 2026-12 起：同一渠道下各账号按自己的偏移错开，到点各自执行（不再是整渠道同时）
+  const ruleJit = { enabled: true, time: "09:00", jitterMin: 120 }; // 错开 0~120 分钟，足够区分账号
+  const pA = checkinPlannedAt(day, "trae", ruleJit, "acc-a");
+  const pB = checkinPlannedAt(day, "trae", ruleJit, "acc-b");
+  ok("同渠道不同账号的计划时刻不同（账号级错峰）", pA !== pB, `A=${pA} B=${pB}`);
+  const lo = Math.min(pA, pB);
+  const hi = Math.max(pA, pB);
+  ok("早到点的账号先执行，晚的账号还在等", checkinDueKey(lo + 1000, day, prevDay, "trae", ruleJit, "", 0, pA < pB ? "acc-a" : "acc-b") === day && checkinDueKey(lo + 1000, day, prevDay, "trae", ruleJit, "", 0, pA < pB ? "acc-b" : "acc-a") === "");
+  ok("两账号都到点后各自执行", checkinDueKey(hi + 1000, day, prevDay, "trae", ruleJit, "", 0, "acc-a") === day && checkinDueKey(hi + 1000, day, prevDay, "trae", ruleJit, "", 0, "acc-b") === day);
 
   // 跨午夜：找一组 (日期, 渠道) 使 23:30 + 抖动 落在次日凌晨（hash 确定，必然存在）
   let crossCase = null;
@@ -214,7 +228,7 @@ ok("poolView 输出 checkinAuto 规则", /checkinAuto: \{ enabled: !!\(rule && r
 ok("IPC proxy_checkin_auto_set 已注册", /ipcMain\.handle\(\s*"proxy_checkin_auto_set"/.test(idx));
 ok("poolView 读的是按渠道规则", /settings\(\)\.checkinAutoRules/.test(idx));
 ok("checkinBatch 落今日签到记录", /store\.noteCheckin\(acc\.id, r, useAct\)/.test(idx) && /store\.noteCheckin\(acc\.id, \{ ok: false, message: msg \}, useAct\)/.test(idx));
-ok("tick 遍历渠道规则（per-channel 当日标记）", /lastAutoCheckinDay\[channel\] = dueKey;/.test(idx) && /for \(const \[channel, rule\] of Object\.entries\(rules\)\)/.test(idx));
+ok("tick 遍历渠道规则（按「渠道:账号」错峰当日标记）", /lastAutoCheckinDay\[key\] = dueKey;/.test(idx) && /for \(const \[channel, rule\] of Object\.entries\(rules\)\)/.test(idx) && /autoCheckinKey\(channel, acc\.id\)/.test(idx));
 ok("tick 计划判定走可测纯函数（跨午夜分支）", /checkinDueKey\(/.test(idx) && /function checkinDueKey\(/.test(idx));
 ok("tick 串行跑渠道（互斥不被并行拒掉）", /autoRunning/.test(idx));
 const pre = read("electron/preload.cjs");
@@ -230,7 +244,7 @@ ok("自动签到预检跳过已签", /今日已签到（预检跳过）/.test(id
 ok("一键签到带 autoFirst，单账号不带", /autoFirst: !accountId && act === "checkin"/.test(idx));
 ok("人机校验编排已抽成 solveCheckinCaptcha", /async function solveCheckinCaptcha\(/.test(idx));
 ok("预检排除 deferred 与 windowClosed（都不算已成功）", /acc\.checkin\.deferred !== true && acc\.checkin\.windowClosed !== true/.test(idx));
-ok("改自动签到时间清当天记号与延后（ZCode 改时间后可重跑）", /delete lastAutoCheckinDay\[channel\]/.test(idx) && /delete autoDeferredUntil\[channel\]/.test(idx));
+ok("改自动签到时间清当天记号与延后（ZCode 改时间后可重跑）", /delete lastAutoCheckinDay\[k\]/.test(idx) && /delete autoDeferredUntil\[k\]/.test(idx));
 const adSrc = read("electron/backend/proxy/adapters.cjs");
 ok("ZCode 窗口未开返回活动未开启（不混进已领取）", /windowClosed: true, message: "领取活动未开启/.test(adSrc));
 const storeSrc = read("electron/backend/proxy/store.cjs");

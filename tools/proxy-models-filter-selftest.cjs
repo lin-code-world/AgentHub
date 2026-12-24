@@ -85,6 +85,7 @@ async function main() {
   const headersCfg = JSON.parse(JSON.stringify(rules.DEFAULTS["headers.json"]));
   headersCfg.trae.chatUrl = "http://127.0.0.1:19551/tr/chat";
   headersCfg.trae.mirrorChatUrl = "";
+headersCfg.trae.agentV3Url = "";
   headersCfg.workbuddy.chatUrl = "http://127.0.0.1:19551/wb/chat";
   headersCfg.workbuddy_ai.consoleChatUrl = "";
   headersCfg.workbuddy_ai.chatUrl = "http://127.0.0.1:19551/wba/chat";

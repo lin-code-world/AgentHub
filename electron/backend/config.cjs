@@ -160,6 +160,8 @@ function defaultConfig() {
       firstByteBaseMs: 30000, // 首字节基础预算（30s，按输入规模追加、封顶 firstByteMaxMs）
       firstByteMaxMs: 180000, // 首字节预算封顶（超长 prompt 的 prefill 可能上百秒）
       streamIdleMs: 300000, // 流式相邻数据空闲超时（300s，收到新数据即重置）
+      agentV3WaitMs: 300000, // Trae agent-v3 首字节/排队等待预算（默认 300s，对齐 magpie STREAM_HEAD_MS；非会员会先在上游队列里等）
+      checkinConfirmDelayMs: 20000, // Trae 签到确认延迟（默认 20s，对齐 trae2api-hub CHECKIN_CONFIRM_DELAY_SECONDS；领后状态未翻转时隔这么久再领一次）
       httpJsonTimeoutMs: 60000, // 非流式 JSON 请求（额度查询 / token 刷新）总超时（60s）
       retrySameAccountCount: 1, // 瞬时错误同账号原地重发次数（0~5，对齐 retryCount）
       retrySameAccountIntervalMs: 1000, // 同账号原地重发退避间隔（毫秒，200~10000）

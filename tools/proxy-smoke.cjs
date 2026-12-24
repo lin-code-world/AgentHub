@@ -599,6 +599,9 @@ async function main() {
   const headersCfg = JSON.parse(headersBackup);
   headersCfg.trae.chatUrl = "http://127.0.0.1:19530/trae/chat";
   headersCfg.trae.mirrorChatUrl = "";
+  // 这套段测的是旧 llm_utils_chat 通道的调度/换号语义（假游上游只认旧响应格式），
+  // 新 agent-v3 通道由 tools/proxy-trae-agentv3-selftest.cjs 单独覆盖，所以这里显式关掉
+  headersCfg.trae.agentV3Url = "";
   headersCfg.workbuddy.chatUrl = "http://127.0.0.1:19530/wb/chat";
   fs.writeFileSync(headersPath, JSON.stringify(headersCfg, null, 2));
   rules.reload("headers.json");

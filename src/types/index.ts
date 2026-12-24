@@ -111,7 +111,7 @@ export interface ProxyCheckinAutoRule {
   enabled: boolean;
   /** 每日执行时间 HH:mm */
   time: string;
-  /** 抖动分钟数：到点后随机延迟 0~jitterMin 分钟执行（当天内固定，默认 0 = 不抖） */
+  /** 抖动分钟数：同一渠道下不同账号各自的签到时刻随机错开 0~jitterMin 分钟（每个账号偏移固定，默认 0 = 不抖） */
   jitterMin: number;
 }
 

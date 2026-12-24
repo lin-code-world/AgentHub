@@ -810,7 +810,7 @@ async function saveAutoCheckin() {
     const L = checkinLabels(ch.id);
     toast(
       r.enabled
-        ? `${ch.display}：自动${L.shortRun}已开启（每天 ${r.time}${r.jitterMin ? ` 起随机 ${r.jitterMin} 分钟内` : ""}执行）`
+        ? `${ch.display}：自动${L.shortRun}已开启（每天 ${r.time}${r.jitterMin ? ` 起 ${r.jitterMin} 分钟内各账号错峰` : ""}执行）`
         : `${ch.display}：自动${L.shortRun}已关闭`
     );
   } catch (e) {
@@ -2673,7 +2673,7 @@ onUnmounted(() => {
             </div>
           </div>
           <div class="auto-hint">
-            抖动 = 到点后随机延迟 0~N 分钟再执行（避免和其他用户整点同时请求上游）；当天内的延迟值是固定的，0 = 准点执行。
+            抖动 = 同一渠道下不同账号各自的签到时刻随机错开 0~N 分钟（每个账号按自己的偏移到点执行，避免同渠道账号扎堆打上游）；当天内每个账号的偏移固定，0 = 所有账号准点一起签。
           </div>
           <div class="p-actions">
             <button class="btn" @click="autoDlg = null">取消</button>
