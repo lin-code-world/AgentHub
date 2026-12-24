@@ -743,8 +743,11 @@ const trae = {
   async chatAgentV3({ account, secrets, model, body, emit }) {
     const c = this.cfg();
     const { deviceId, machineId } = deviceIds(account);
+    // 与 legacy rewriteBody 同口径：先把客户端传的模型名归一化（mapModel 处理下划线↔横线、
+    // 大小写不敏感等变体）再给 agent-v3 端点（其契约要求基础模型名）
+    const { configName } = this.mapModel(model);
     const taskBody = traeV3.buildAgentTaskBody({
-      model,
+      model: configName,
       messages: body && body.messages,
       uid: account && account.uid,
       deviceId,
@@ -760,8 +763,9 @@ const trae = {
       headers,
       body: sealed.body,
       // 新通道排队期可能 260s 无任何事件（request_wait_in_queue 每秒一个），
-      // 通用 30s 首字节预算会在排队途中误杀——trae 单独用排队等待预算（默认 300s）
-      firstByteMs: traeV3.firstByteBudgetMs(c),
+      // 通用 30s 首字节预算会在排队途中误杀——trae 单独用排队等待预算（默认 300s）。
+      // 配置源传 proxyConfig()（agentV3WaitMs 定义在代理配置段，与 timeoutMs 同口径；规则文件里没有这个键）
+      firstByteMs: traeV3.firstByteBudgetMs(proxyConfig()),
     });
     let settled = false;
     let produced = false;

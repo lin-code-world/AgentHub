@@ -689,7 +689,8 @@ let autoRunning = false;
 /** 抖动偏移（毫秒）：同一天同一渠道、同一账号确定性伪随机（FNV-1a），跨天重算——
  *  到点后随机延迟 0~jitterMin 分钟执行，即同一渠道下每个账号的签到时刻各不相同。
  *  参考 trae2api-hub 的「账号之间按 pacing 错峰（45s + 0~75s 抖动）」：这里把错峰做进
- *  自动签到的计划时刻本身，而不是批量循环里的固定 sleep（小 jitterMin 时仍可用于防整点撞车）。 */
+ *  自动签到的计划时刻本身；jitterMin=0 时同渠道账号会在同一刻到期，由 checkinAutoTick
+ *  的循环里补 800~2000ms 间隔兜底（防风控）。 */
 function checkinJitterOffset(day, channel, jitterMin, accountKey = "") {
   const j = Math.max(0, Math.min(180, Math.round(Number(jitterMin) || 0)));
   if (!j) return 0;
@@ -774,9 +775,14 @@ function checkinAutoTick() {
     autoRunning = true;
     void (async () => {
       try {
+        let done = 0; // 本轮已发起的签到数：同 tick 内多个账号到期时，账号之间仍要隔开随机时间
         for (const { channel, key, accountId, dueKey } of due) {
           if (Date.now() < (autoDeferredUntil[key] || 0)) continue;
           lastAutoCheckinDay[key] = dueKey;
+          // 防风控节奏：逐账号单批调用时 checkinBatch 内的 800~2000ms 间隔不可达（accounts.length>1 才注入），
+          // 这里补回——jitterMin=0（或几个账号恰好同一时刻到点）时不至于同一 tick 内背靠背连打上游
+          if (done > 0) await new Promise((r) => setTimeout(r, 800 + Math.floor(Math.random() * 1200)));
+          done++;
           let res = null;
           try {
             res = await checkinBatch({ accountId, action: "checkin" });

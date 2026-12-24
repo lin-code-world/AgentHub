@@ -138,9 +138,8 @@ async function main() {
     ok("4001 + too long → 413（输入过大优先于码）", tooLong[0].status === 413, JSON.stringify(tooLong));
     const queue = v3.frameToEmit({ event: "request_wait_in_queue", data: JSON.stringify({ position: 64, message: "Too many current requests.", queue_id: "q1" }) });
     ok("排队事件 → 不产 emit（不是错误也不是内容）", queue.emits.length === 0);
-    ok("排队事件 → 带 waiting 位置信息", queue.waiting && queue.waiting.position === 64 && queue.waiting.queueId === "q1");
     const prog = v3.frameToEmit({ event: "progress_notice", data: JSON.stringify({ position: 3 }) });
-    ok("progress_notice 也按等待处理（不产 emit）", prog.emits.length === 0 && prog.waiting && prog.waiting.position === 3);
+    ok("progress_notice 也按等待处理（不产 emit）", prog.emits.length === 0);
   }
 
   console.log("T6b 排队等待预算（trae 新通道单独放宽，不走通用 30s 首字节）");

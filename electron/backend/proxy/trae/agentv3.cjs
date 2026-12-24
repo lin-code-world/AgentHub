@@ -22,13 +22,11 @@
 const crypto = require("node:crypto");
 const util = require("../util.cjs");
 
-const AGENT_V3_PATH = "/api/agent/v3/create_agent_task";
 // 官方 Trae CN 客户端（3.4.38）内置 key：客户端里硬编码的固定值，多个逆向项目从客户端 / llm-api 侧找回
 // （trae2api-hub 的 trae_agent_v3.py、magpie-community/plugins 的 agentv3.mjs 均登记同一串）。
 // 上游哪天换 key 时，需要重新从客户端二进制 / 接口里提取。
 const BASE_KEY_HEX = "6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955";
 const V3_CLIENT = { version: "3.4.38", code: "20261124" };
-const AGENT_V3_ORIGIN = "https://api5-normal.mchost.guru";
 
 /** 请求体密封：base64(nonce ‖ 密文 ‖ tag)，pin/salt 十六进制，at 秒级作为 AAD。 */
 function sealBody(plain, { salt, nonce, at } = {}) {
@@ -323,35 +321,14 @@ function buildAgentTaskHeaders({ secrets, account, deviceId, machineId, sealed, 
   return h;
 }
 
-/** SSE 事件读取：按空行分帧，event + 多行 data 拼回来 */
-function parseSseFrames(chunk, carry) {
-  const frames = [];
-  const buf = (carry || "") + chunk;
-  let rest = buf;
-  let idx;
-  while ((idx = rest.indexOf("\n\n")) >= 0) {
-    const raw = rest.slice(0, idx);
-    rest = rest.slice(idx + 2);
-    let ev = "";
-    let data = "";
-    for (const ln of raw.split("\n")) {
-      if (ln.startsWith("event:")) ev = ln.slice(6).trim();
-      else if (ln.startsWith("data:")) data += ln.slice(5).trim();
-    }
-    if (ev || data) frames.push({ event: ev, data });
-  }
-  return { frames, carry: rest };
-}
-
 /**
  * 把 agent-v3 的 SSE 帧翻译成 gateway 的 emit 事件（delta / usage / finish / error）。
- * 返回 { skip: boolean }：true 表示这一帧不产生任何客户端可消费事件。
+ * 返回 { emits }：emits 为空表示这一帧不产生任何客户端可消费事件。
  * 手机端：thought 里带 thought（思考文字）也计入 reasoning_content（与老接口口径一致）。
  */
-function frameToEmit(frame, state) {
+function frameToEmit(frame) {
   const d = safeJson(frame.data) || {};
   const ev = frame.event || d.event || d.type || "";
-  state = state || {};
   if (ev === "output" || ev === "thought" || ev === "message") {
     const delta = {};
     const content = typeof d.response === "string" ? d.response : typeof d.content === "string" ? d.content : typeof d.thought === "string" ? d.thought : "";
@@ -377,13 +354,17 @@ function frameToEmit(frame, state) {
   // 不是内容、也不是错误，按等待处理——不能当成空流失败，也不能让客户端看到它当报错。
   // 读法参考 magpie-community/plugins（「Queue events are ignored」）：只记状态，不产 emit。
   if (ev === "request_wait_in_queue" || ev === "progress_notice" || ev === "queue") {
-    return { emits: [], waiting: { position: Number(d.position) || 0, queueId: d.queue_id || "", message: String(d.message || "") } };
+    return { emits: [] };
   }
-  if (ev === "error" || (!ev && (d.code != null || d.error != null) && !d.thought && !d.content)) {
+  if (ev === "error" || (!ev && ((d.code !== null && d.code !== undefined) || (d.error !== null && d.error !== undefined)) && !d.thought && !d.content)) {
     const code = Number(d.code) || 0;
     const msgText = String(d.message || d.msg || (d.error && d.error.message) || "");
     // 输入过大（code 可能是 4001 这类通用码）必须优先于码判：与老接口同口径，归 413
-    const status = code === 1005 ? 402 : util.isInputTooLargeMsg(msgText) ? 413 : code === 1008 ? 429 : code === 4008 ? 429 : code === 4001 ? 404 : 502;
+    let status = 502;
+    if (code === 1005) status = 402;
+    else if (util.isInputTooLargeMsg(msgText)) status = 413;
+    else if (code === 1008 || code === 4008) status = 429;
+    else if (code === 4001) status = 404;
     return { emits: [{ type: "error", status, code, message: msgText || `上游错误 ${code}` }] };
   }
   return { emits: [] };
@@ -397,9 +378,16 @@ function safeJson(s) {
   }
 }
 
+/** agent-v3 首字节预算：非会员请求会先在上游队列里等（实测 position 64→24 期间 260s 无事件，
+ * 之后每秒一个 request_wait_in_queue），沿用通用 30s 预算会在排队途中被误判超时。
+ * 独立放宽到排队等待上限（默认 300s，对齐 magpie 的 STREAM_HEAD_MS=300000），
+ * 运行时可用代理配置 agentV3WaitMs 覆盖。 */
+function firstByteBudgetMs(cfg, env = process.env) {
+  const raw = Number((cfg && cfg.agentV3WaitMs) || env.AGENTHUB_TRAE_V3_WAIT_MS || 0);
+  return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 300000;
+}
+
 module.exports = {
-  AGENT_V3_PATH,
-  AGENT_V3_ORIGIN,
   V3_CLIENT,
   BASE_KEY_HEX,
   sealBody,
@@ -409,16 +397,6 @@ module.exports = {
   buildVariables,
   buildAgentTaskBody,
   buildAgentTaskHeaders,
-  parseSseFrames,
   frameToEmit,
   firstByteBudgetMs,
 };
-
-/** agent-v3 首字节预算：非会员请求会先在上游队列里等（实测 position 64→24 期间 260s 无事件，
- * 之后每秒一个 request_wait_in_queue），沿用通用 30s 预算会在排队途中被误判超时。
- * 独立放宽到排队等待上限（默认 300s，对齐 magpie 的 STREAM_HEAD_MS=300000），
- * 运行时可用代理配置 agentV3WaitMs 覆盖。 */
-function firstByteBudgetMs(cfg, env = process.env) {
-  const raw = Number((cfg && cfg.agentV3WaitMs) || env.AGENTHUB_TRAE_V3_WAIT_MS || 0);
-  return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 300000;
-}
