@@ -118,9 +118,10 @@ const DEFAULTS = {
       // 登录/账号类插件端点的上游域
       pluginBase: "https://www.workbuddy.cn",
       // 会话在线保活（5.13.2 SessionPresenceService）：登录后上报一次设备，随后按服务端下发的
-      // next_heartbeat_seconds 周期心跳（10s~3600s，默认 30s）
+      // next_heartbeat_seconds 周期心跳；下限由 presenceMinIntervalSec 钳制（防 30s 级机器特征，见 wbPresence.cjs 头注）
       presenceReportUrl: "https://www.workbuddy.cn/v2/plugin/auth/sessions/report",
       presenceHeartbeatUrl: "https://www.workbuddy.cn/v2/plugin/auth/sessions/heartbeat",
+      presenceMinIntervalSec: 300,
       // 刷新渠道标识（两处口径不一致："plugin" 与 "workbuddy"，实测后固化）
       refreshSource: "plugin",
       // X-Device-Token 设备风控头兜底值（优先级：账号 deviceToken > 此处 > data 目录 device_token.txt）

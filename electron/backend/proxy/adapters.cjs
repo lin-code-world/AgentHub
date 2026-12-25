@@ -1299,6 +1299,14 @@ function wbRequestId() {
   return crypto.randomUUID().replace(/-/g, "");
 }
 
+/** billing/auth 类 401 的上游原文摘要（HTTP 状态 + 业务码 + 文案）：判「需重登」时透传给账号错误信息。
+ *  旧版只记固定文案「凭证失效」，上游 12153/revoked 这类定性证据被吞掉，掉号永远定不了案（2026-12 排障实证）。 */
+function wbAuthErr(r) {
+  const msg = String((r && r.data && (r.data.message || r.data.msg)) || (r && r.message) || "");
+  const code = r && r.data && r.data.code != null ? ` code=${r.data.code}` : "";
+  return `上游 HTTP ${Number(r && r.status) || 0}${code}${msg ? ` · ${msg}` : ""}`;
+}
+
 // 新版个人余额三端点（5.13.2）的包代码清单：与官方客户端 getPersonalUsage 的 paid/free 分页参数一致
 const WB_PAID_PACKAGE_CODES = [
   "TCACA_code_002_AkiJS3ZHF5", "TCACA_code_005_maRGyrHhw1", "TCACA_code_003_FAnt7lcmRT",
@@ -1912,7 +1920,7 @@ function makeWorkBuddy(channelId) {
           for (const base of bases) {
             for (const p of ["/v2/billing/meter/get-enterprise-user-usage", "/billing/meter/get-enterprise-user-usage"]) {
               const r = await post(base, p, "{}");
-              if (r.status === 401) return { authError: true };
+              if (r.status === 401) return { authError: true, message: wbAuthErr(r) };
               if (!r.ok || !r.data) {
                 lastErr = `HTTP ${r.status}`;
                 continue;
@@ -1934,7 +1942,7 @@ function makeWorkBuddy(channelId) {
           const accounts = [];
           for (let page = 1; page <= 10; page++) {
             const r = await post(base, p, JSON.stringify({ PageNumber: page, PageSize: 200, Status: [0, 3], ...extra }));
-            if (r.status === 401) return { authError: true, accounts };
+            if (r.status === 401) return { authError: true, accounts, message: wbAuthErr(r) };
             const d = (r.data && (r.data.data || r.data)) || null;
             if (!r.ok || !d) {
               return { ok: false, status: r.status, accounts, message: (r.data && (r.data.msg || r.data.message)) || r.message || `HTTP ${r.status}` };
@@ -1963,7 +1971,10 @@ function makeWorkBuddy(channelId) {
           const shaped = parseWbSummary(summary.data);
           if (shaped) return shaped;
         }
-        if (summary.status === 401 || paid.authError || free.authError) return { authError: true };
+        if (summary.status === 401 || paid.authError || free.authError) {
+          const em = String((paid && paid.message) || (free && free.message) || (summary.status === 401 ? wbAuthErr(summary) : "") || "");
+          return { authError: true, message: em };
+        }
         // 三路全失败：回退旧单端点
         const body = JSON.stringify({
           PageNumber: 1,
@@ -1977,7 +1988,7 @@ function makeWorkBuddy(channelId) {
         for (const b of bases) {
           for (const p of ["/billing/meter/get-user-resource", "/v2/billing/meter/get-user-resource"]) {
             const r = await post(b, p, body);
-            if (r.status === 401) return { authError: true };
+            if (r.status === 401) return { authError: true, message: wbAuthErr(r) };
             if (!r.ok || !r.data) {
               lastErr = `HTTP ${r.status}`;
               continue;
@@ -2005,7 +2016,7 @@ function makeWorkBuddy(channelId) {
       for (const base of bases) {
         for (const p of [path, "/v2" + path]) {
           const r = await post(base, p, body);
-          if (r.status === 401) return { authError: true };
+          if (r.status === 401) return { authError: true, message: wbAuthErr(r) };
           if (!r.ok || !r.data) {
             lastErr = `HTTP ${r.status}`;
             continue;
@@ -2205,7 +2216,7 @@ function makeWorkBuddy(channelId) {
             refreshToken: d.refreshToken || d.refresh_token ? String(d.refreshToken || d.refresh_token) : secrets.refreshToken,
           };
         }
-        lastErr = (r.data && (r.data.message || r.data.msg)) || r.message || `刷新失败 HTTP ${r.status}`;
+        lastErr = wbAuthErr(r); // 如：上游 HTTP 401 code=12153 · invalid_grant: refresh token revoked
       }
       return { ok: false, message: lastErr };
     },
@@ -5520,7 +5531,9 @@ function resolveModelTarget(model, channel, cfg) {
 // ===== 刷新并发互斥（single-flight） =====
 // 上游 refreshToken 是轮换语义（实测：旧 refreshToken 可能一次性失效）：
 // 并发 401 各自拿同一个旧 token 刷，后发者必然失败并把好号误判 relogin。
-// 按账号收敛为单飞——并发调用共享同一个 promise，成功者写库，其余复用结果
+// 按账号收敛为单飞——并发调用共享同一个 promise，成功者写库，其余复用结果。
+// 单飞只盖住「同时在途」；调用方手里的 secrets 快照可能已经过期（别的入口先刷成功落了库），
+// 所以进入前先比对库内最新 refreshToken——变了就直接复用库值，绝不再拿旧快照重复消耗一次性票。
 const refreshInflight = new Map();
 
 function refreshTokenLocked(channel, account, secrets, extraOrigins) {
@@ -5529,6 +5542,16 @@ function refreshTokenLocked(channel, account, secrets, extraOrigins) {
   const key = `${channel}:${(account && (account.id || account.uid)) || ""}`;
   const inflight = refreshInflight.get(key);
   if (inflight) return inflight;
+  try {
+    if (account && account.id) {
+      const cur = store.accountSecrets(store.getAccount(account.id) || {});
+      if (cur && cur.token && cur.refreshToken && secrets && cur.refreshToken !== secrets.refreshToken) {
+        return Promise.resolve({ ok: true, token: cur.token, refreshToken: cur.refreshToken, reused: true });
+      }
+    }
+  } catch {
+    /* 查库复用是防误杀的观察逻辑：读失败照常走刷新，不能把调用方拖进错误分支 */
+  }
   const p = Promise.resolve()
     .then(() => ad.refreshToken(account, secrets, extraOrigins))
     .finally(() => refreshInflight.delete(key));

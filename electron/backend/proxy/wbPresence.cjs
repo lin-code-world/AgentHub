@@ -10,7 +10,10 @@
  */
 // 反代网关 · WorkBuddy 国内版会话在线保活（对齐官方客户端 5.13.2 SessionPresenceService）
 // 登录后先上报一次设备（sessions/report），随后按服务端下发的 next_heartbeat_seconds 周期
-// 心跳（sessions/heartbeat）：10s~3600s，缺省 30s；失败退避 30s→300s；404/501 停 30min。
+// 心跳。周期下限不跟官方的 10s/30s——2.4.1 起上游对插件凭据家族做批量吊销（社区 12153 风暴），
+// 「无账号级设备令牌 + 30s 级心跳」正是最像机器的形态，而 presence 对对话链路没有实际收益：
+// 缺省与下限统一抬到 300s（rules 的 presenceMinIntervalSec 可调），保留「在线」语义又不形成秒级特征。
+// 失败退避 30s→300s；404/501 停 30min。
 // 只对在线账号发（disabled/relogin 不发，避免失效凭证反复试探）；关闭的渠道不发。
 "use strict";
 const store = require("./store.cjs");
@@ -20,9 +23,8 @@ const wakeGuard = require("../wakeGuard.cjs");
 const CHANNEL = "workbuddy";
 const TICK_MS = 10000;
 const FIRST_DELAY_MS = 5000;
-const DEFAULT_INTERVAL_S = 30;
-const MIN_INTERVAL_S = 10;
 const MAX_INTERVAL_S = 3600;
+const FALLBACK_MIN_INTERVAL_S = 300; // rules 读不到 workbuddy.presenceMinIntervalSec 时的兜底下限
 const BACKOFF_BASE_MS = 30000;
 const BACKOFF_MAX_MS = 300000;
 const NOT_FOUND_DELAY_MS = 1800000;
@@ -33,10 +35,23 @@ let ticking = false;
 const states = new Map();
 const inflight = new Set();
 
+/** 心跳周期下限（秒）：取 rules workbuddy.presenceMinIntervalSec，读不到回落 300s（理由见文件头注） */
+function minIntervalSec() {
+  try {
+    const c = adapters.get(CHANNEL).cfg();
+    const v = Number(c && c.presenceMinIntervalSec);
+    if (Number.isFinite(v) && v > 0) return v;
+  } catch {
+    /* 规则不可读不拦保活：走兜底下限 */
+  }
+  return FALLBACK_MIN_INTERVAL_S;
+}
+
 function clampIntervalMs(sec) {
   const s = Number(sec);
-  if (!Number.isFinite(s) || s <= 0) return DEFAULT_INTERVAL_S * 1000;
-  return Math.min(MAX_INTERVAL_S, Math.max(MIN_INTERVAL_S, s)) * 1000;
+  const floor = minIntervalSec();
+  if (!Number.isFinite(s) || s <= 0) return floor * 1000;
+  return Math.min(MAX_INTERVAL_S, Math.max(floor, s)) * 1000;
 }
 
 function stateOf(id) {

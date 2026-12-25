@@ -101,9 +101,17 @@ async function refreshAccount(id) {
       r = await adapter.queryCredits(acc, secrets).catch((e) => ({ error: String((e && e.message) || e) }));
     }
     if (r.authError) {
-      pool.coolAccount(acc.id, "relogin");
-      store.noteError(acc.id, String(r.message || "凭证失效，请重新登录该账号"));
-      throw new Error("凭证失效，请重新登录该账号");
+      // 与对话链路同阈值：此前「额度刷新一次失败即判 relogin」，一次时序竞态（轮换重放、上游瞬时抽风）
+      // 就能误杀好号，而 relogin 账号又被定时刷新跳过（见 refreshAll），只剩人工重登一条路。
+      // 现在连续 3 次才判废，中间 60s 短冷却；任何一次余额成功会复位计数（本函数尾部 resetSessionDead）。
+      const detail = String(r.message || (!rr.ok && rr.message) || "凭证失效，需重新登录").slice(0, 200);
+      store.noteError(acc.id, detail);
+      if (pool.noteSessionDead(acc.id)) {
+        pool.coolAccount(acc.id, "relogin", `${detail}（额度刷新连续 3 次失败，请重新登录）`);
+        throw new Error("凭证失效，请重新登录该账号");
+      }
+      pool.coolAccountMs(acc.id, Date.now() + 60000, `凭证疑似失效，60 秒后自动重试：${detail}`);
+      throw new Error("凭证疑似失效（已安排自动重试，连续 3 次才判定需重登）");
     }
   }
   if (r.error) {
