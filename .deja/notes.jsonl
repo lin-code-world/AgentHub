@@ -1,0 +1,1 @@
+{"ts":"2026-12-25T10:20:00Z","project":"fork/AgentHub","text":"排障教训：号池账号状态从 relogin/cooling 回到 online 时，不能直接判为『自愈』——必须对账 accounts.token_at（凭据写入时刻）与 oplog『OAuth 登录』记录，人工重登会让两者同刻跳变。本次 WorkBuddy 12153 排障中曾把用户 17:23 手动重登的谢依彤误判为 3 次缓冲自愈，被用户纠正。另：上游网关层（APISIX）吊销形态 = 401 带 HTML 错误页无 JSON 业务码；应用层吊销 = 401/403 带 code=12153 invalid_grant。","tags":["gotcha","workbuddy","排障"]}
