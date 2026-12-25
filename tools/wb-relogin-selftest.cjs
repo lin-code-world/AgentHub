@@ -106,6 +106,13 @@ function ok(cond, label) {
   const st = wbPresence._states.get(id);
   ok(st && st.nextAt - Date.now() > 280000, `心跳被抬到下限（剩 ${st ? Math.round((st.nextAt - Date.now()) / 1000) : "?"}s，期望 ≥ 280s）`);
 
+  // ===== 4. wbAuthErr：上游原话摘要口径 =====
+  const { wbAuthErr } = adapters;
+  ok(wbAuthErr({ status: 401, data: { code: 12153, message: "invalid_grant: refresh token revoked" } }).includes("code=12153"), "应用层 JSON 401 → 摘要含业务码与文案");
+  const htmlErr = wbAuthErr({ status: 401, data: null, text: "<html>\n<head><title>401 Authorization Required</title></head>\n<body><center><h1>401</h1></center></body>\n</html>" });
+  ok(/上游 HTTP 401 · .*401 Authorization Required/.test(htmlErr), "入口网关层 HTML 401 → 摘要带回正文判层");
+  ok(wbAuthErr({ status: 0, data: null, message: "fetch failed" }) === "上游 HTTP 0 · fetch failed", "网络失败 → 状态 0 + 失败原因");
+
   // 还原适配器方法，避免影响同进程后续用例
   for (const k of Object.keys(saved)) {
     if (saved[k]) wb[k] = saved[k];

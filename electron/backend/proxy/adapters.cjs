@@ -1304,7 +1304,9 @@ function wbRequestId() {
 function wbAuthErr(r) {
   const msg = String((r && r.data && (r.data.message || r.data.msg)) || (r && r.message) || "");
   const code = r && r.data && r.data.code != null ? ` code=${r.data.code}` : "";
-  return `上游 HTTP ${Number(r && r.status) || 0}${code}${msg ? ` · ${msg}` : ""}`;
+  // 无应用层 JSON 时（实测 WorkBuddy 入口网关层的 401 是 HTML 错误页/空体），附正文开头摘要作「哪一层拒的」判据
+  const raw = code || msg ? "" : String((r && r.text) || "").replace(/\s+/g, " ").trim().slice(0, 120);
+  return `上游 HTTP ${Number(r && r.status) || 0}${code}${msg ? ` · ${msg}` : raw ? ` · ${raw}` : ""}`;
 }
 
 // 新版个人余额三端点（5.13.2）的包代码清单：与官方客户端 getPersonalUsage 的 paid/free 分页参数一致
@@ -5851,6 +5853,8 @@ function consistencyReport() {
 }
 
 module.exports = { get, ADAPTERS, channelModelIds, channelRateFlags, reverseAliasEntry, resolveModelTarget, absorbedByAlias, isAbsorbedName, aliasRowAbsorbed, absorbingAlias, mergedModels, listableModels, modelOwners, modelOwnersIgnoringExclusions, modelExcludedChannelsOf, classifyOverride, channelOn, modelReasoningEfforts, channelModelContext, normalizeModelsUrl, httpJson, refreshTokenLocked, setPendingCaptcha, getPendingCaptcha,
+  // 供自测校验 WB 401 上游原话摘要口径（tools/wb-relogin-selftest.cjs）
+  wbAuthErr,
   // 自定义提供商：动态实例化的通用 OpenAI 兼容适配器（provider.cjs 的探测与自测直用这一支）
   makeOpenaiCompat, compatUrl, statusFromCompatError, compatModelEntries,
   // 适配器契约（启动期校验 + 自测复验用）
