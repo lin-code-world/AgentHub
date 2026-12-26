@@ -803,8 +803,14 @@ function classifyUpstream(e, planLimit, channel) {
 const ACCOUNT_BLOCKED_MSG =
   "账号被上游风控拦截（403 request illegal / code 11140）：该账号的模型调用已被上游整体拒绝，" +
   "与提问内容无关（改提问无效）。请改用其它账号，或在客户端重新登录该账号以更换会话";
-function humanizeAccountBlocked(e, cls) {
-  if (e && cls && cls.kind === "account_blocked") e.message = ACCOUNT_BLOCKED_MSG;
+/** 小浣熊的账号级模型调用拒绝（403 code 200114「当前请求无权访问模型服务」）：
+ *  2026-12-26 实测，同一批 4 个账号对全部模型都返回 200114，但登录态与积分端点照常可用；
+ *  原样透传只会让人以为模型名写错或去重试，改写成本机能执行的说法 */
+const RACCOON_ACCOUNT_BLOCKED_MSG =
+  "账号被上游拒绝访问模型服务（403 code 200114「当前请求无权访问模型服务」）：该账号的模型调用已被上游整体拒绝，" +
+  "与提问内容无关（换模型也无效）。请改用其它账号，或检查该账号在上游的套餐/权益";
+function humanizeAccountBlocked(e, cls, channel) {
+  if (e && cls && cls.kind === "account_blocked") e.message = channel === "raccoon" ? RACCOON_ACCOUNT_BLOCKED_MSG : ACCOUNT_BLOCKED_MSG;
   return e;
 }
 
@@ -1630,7 +1636,7 @@ async function handleChat(req, res, settings, surface, convNotes) {
               // 确定性拒绝（prompt_too_long / fatal / model_denied）换号必白撞，
               // 流中路径也必须终止，否则客户端参数错误会逐个冷却全池账号
               const cls = classifyUpstream(lastErr, false, chan);
-              humanizeAccountBlocked(lastErr, cls);
+              humanizeAccountBlocked(lastErr, cls, chan);
               applyCool(acc.id, targetModel, cls, lastErr.message);
               if (!cls.switchable) {
                 // 输入过大且还有备选渠道：同一模型 id 在各渠道的上下文声明不同，换渠道可能放得下——
@@ -1697,7 +1703,7 @@ async function handleChat(req, res, settings, surface, convNotes) {
               break;
             }
             const cls = classifyUpstream(e, false, chan);
-            humanizeAccountBlocked(e, cls);
+            humanizeAccountBlocked(e, cls, chan);
             markAttempt(cls.kind);
             // 瞬时错误（5xx/网络/超时）同账号原地重发：先在这个账号上按配置次数重发吸收抖动，
             // 用尽才走换号。首字节超时（firstByteTimeout）虽是"慢"不是"账号故障"，

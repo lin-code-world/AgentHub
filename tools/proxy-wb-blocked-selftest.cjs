@@ -144,7 +144,7 @@ async function main() {
   });
   await T("T3 分类是渠道私有扩展点：其它渠道不得跟着变", () => {
     assert(typeof adapters.get("trae").classifyError !== "function", "trae 不应有 classifyError");
-    assert(typeof adapters.get("raccoon").classifyError !== "function", "raccoon 不应有 classifyError");
+    assert(adapters.get("raccoon").classifyError({ status: 403, message: "HTTP 403：forbidden" }) === null, "raccoon 只认自己的 200114，不能接别的错");
   });
 
   // ===== ② 探活 =====

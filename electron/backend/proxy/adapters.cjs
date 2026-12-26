@@ -1265,6 +1265,18 @@ function isWbAccountBlocked(e) {
   return /\b11140\b/.test(s) || /request illegal/i.test(s);
 }
 
+/** 小浣熊账号级模型调用拒绝识别：HTTP 403 + code 200114「当前请求无权访问模型服务」。
+ *  2026-12-26 实测：同一批 4 个账号（轮换前排在池首）对全部模型都返回 200114，但余额查询
+ *  与登录刷新照常 200——是账号在「模型调用」这一面上的权益/风控状态，与模型名、提问内容、
+ *  请求指纹都无关。原样透传会让人以为模型写错或去改提问；双通道判定：HTTP 误码走 body 文本，
+ *  流内 error 事件走 code 字段（与 11-128 / 11140 同口径）。 */
+function isRaccoonAccountBlocked(e) {
+  if (!e) return false;
+  if (Number(e.code) === 200114) return true;
+  const s = String(e.body || e.message || "");
+  return /\b200114\b/.test(s) || /无权访问模型服务/.test(s);
+}
+
 /** X-Device-Token 文件兜底（≤1KB、5min 缓存） */
 let deviceTokenCache = { at: 0, value: "" };
 function readDeviceTokenFile() {
@@ -2546,6 +2558,16 @@ async function fetchRaccoonBills(c, headers) {
 
 const raccoon = {
   id: "raccoon",
+
+  /** 渠道私有业务码分类：200114 = 账号在模型调用面被上游整体拒（见 isRaccoonAccountBlocked）。
+   *  单独成一档是为了两件事：① 立即冷却该账号（否则通用层当 5xx，每次请求都要白撞一遍 403 +
+   *  原地重发 1 秒后再换号）；② 让调用方把上游那句「当前请求无权访问模型服务」改写成本机能
+   *  执行的说法（见 server.cjs 的 RACCOON_ACCOUNT_BLOCKED_MSG）。不进渠道降级——这是账号状态，
+   *  不是渠道故障，罚渠道会误伤同渠道的其它好号 */
+  classifyError(e) {
+    if (isRaccoonAccountBlocked(e)) return { kind: "account_blocked", switchable: true, status: 403 };
+    return null;
+  },
 
   // 临期预刷新窗口（credits.cjs 用）：小浣熊 access 仅 3h（会话1 §2），若沿用默认 24h，
   // 每轮额度刷新（含定时 30min 一轮）都会触发一次刷新——与桌面端抢同一个 refresh_token
